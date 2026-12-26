@@ -114,14 +114,28 @@ jobs:
           /usr/bin/unzip -l "xattrfix27.ipa" | tail -5
           shasum -a 256 "xattrfix27.ipa" | tee xattrfix27.ipa.sha256
 
-      - name: Report binary sections
+      - name: Assert the HWX carriers are in the binary
         run: |
           set -euo pipefail
           exec > >(tee -a build.log) 2>&1
           BIN=Payload/xattrfix27.app/xattrfix27
           echo "--- arch ---"; lipo -info "$BIN"
-          echo "--- __HWX sections (carriers are read back through getsectiondata) ---"
-          otool -l "$BIN" | awk '/sectname __/{print}' | sort -u
+
+          # Terminus reads its seven carriers back out of its own image through
+          # getsectiondata(__HWX, __<name>). A missing section only shows up at
+          # runtime as a template-load failure, so fail the build instead.
+          SECTS=$(otool -l "$BIN" | awk '/sectname __/{print $2}' | sort -u)
+          echo "--- __HWX sections ---"; echo "$SECTS"
+          rc=0
+          for t in read read_h12 write_max write_exact6 zero zero_h12 zero_h18; do
+            if ! echo "$SECTS" | grep -qx "__${t}"; then
+              echo "::error::missing __HWX section __${t}"
+              rc=1
+            fi
+          done
+          echo "--- carrier sizes in the linked image ---"
+          otool -l "$BIN" | awk '/sectname __(read|read_h12|write_max|write_exact6|zero|zero_h12|zero_h18)$/{n=$2} /^ *size 0x/{if(n){print n, $2; n=""}}'
+          exit $rc
 
       - uses: actions/upload-artifact@v4
         with:
