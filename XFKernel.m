@@ -190,70 +190,144 @@ static BOOL KWrite32(uint64_t address, uint32_t value) {
     return readback == value;
 }
 
-/// Mirrors lara's getvnodefor(): fd -> fileproc -> fp_glob -> fg_data.
-static uint64_t VnodeForPath(const char *path) {
+/// Every hop of the fd-to-vnode chain, logged. Returns the vnode, or 0 with the
+/// failing hop named in `note`. Used by both the read-only inspection and the
+/// chown pass, so a diagnosis can never describe a different path than the one
+/// the write would take.
+static uint64_t VnodeForPathAnnotated(const char *path, NSString **note) {
     uint64_t proc = gSelfProc;
-    if (!proc || !IsKernelPointer(proc)) return 0;
+    if (!proc || !IsKernelPointer(proc)) {
+        if (note) *note = @"no proc address";
+        return 0;
+    }
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         // Directories reachable only through x permission still resolve via
         // the cwd vnode, and cwd is restored immediately afterwards.
+        XFLogMarker(@"walk: open failed (%d), falling back to fd_cdir", errno);
         char saved[PATH_MAX];
         BOOL haveSaved = getcwd(saved, sizeof saved) != NULL;
-        if (chdir(path) != 0) return 0;
+        if (chdir(path) != 0) {
+            if (note) *note = [NSString stringWithFormat:@"open and chdir both "
+                @"failed for %s (errno %d)", path, errno];
+            return 0;
+        }
         uint64_t filedesc = 0;
         BOOL ok = KRead64(proc + kOffProcPFd, &filedesc);
-        uint64_t vnode = 0;
-        ok = ok && KRead64(PACStrip(filedesc) + kOffFiledescFdCdir, &vnode);
-        vnode = PACStrip(vnode);
+        filedesc = PACStrip(filedesc);
+        if (ok && IsKernelPointer(filedesc)) {
+            uint64_t vnode = 0;
+            ok = KRead64(filedesc + kOffFiledescFdCdir, &vnode);
+            vnode = PACStrip(vnode);
+            if (haveSaved) chdir(saved);
+            if (ok && IsKernelPointer(vnode)) return vnode;
+        }
         if (haveSaved) chdir(saved);
-        return ok && IsKernelPointer(vnode) ? vnode : 0;
+        if (note) *note = @"fd_cdir hop did not yield a vnode";
+        return 0;
     }
+    XFLogMarker(@"walk: %s opened as fd %d", path, fd);
 
-    // Two dereferences, not one: proc + kOffProcPFd is the filedesc, and the
-    // fd table pointer lives inside it. Adding both offsets to proc reads
-    // proc + 0xf8, which is not the table - that misread is what made the
-    // next hop a garbage pointer and took the kernel down at the following
-    // read.
+    // proc + kOffProcPFd is the filedesc, and the fd table pointer lives inside
+    // it. Adding both offsets to proc reads an unrelated qword.
     uint64_t filedesc = 0;
-    if (!KRead64(proc + kOffProcPFd, &filedesc)) { close(fd); return 0; }
+    if (!KRead64(proc + kOffProcPFd, &filedesc)) {
+        close(fd);
+        if (note) *note = @"p_fd unreadable";
+        return 0;
+    }
     filedesc = PACStrip(filedesc);
-    if (!IsKernelPointer(filedesc)) { close(fd); return 0; }
+    if (!IsKernelPointer(filedesc)) {
+        close(fd);
+        if (note) *note = [NSString stringWithFormat:
+            @"p_fd 0x%llx is not a kernel pointer", (unsigned long long)filedesc];
+        return 0;
+    }
 
     uint64_t table = 0;
     if (!KRead64(filedesc + kOffFiledescFdOfiles, &table)) {
         close(fd);
+        if (note) *note = @"fd_ofiles unreadable";
         return 0;
     }
     table = PACStrip(table);
-    if (!IsKernelPointer(table)) { close(fd); return 0; }
+    if (!IsKernelPointer(table)) {
+        close(fd);
+        if (note) *note = [NSString stringWithFormat:
+            @"fd_ofiles 0x%llx is not a kernel pointer", (unsigned long long)table];
+        return 0;
+    }
 
     uint64_t fileproc = 0;
-    if (!KRead64(table + 8ULL * (uint64_t)fd, &fileproc) || !fileproc) {
+    if (!KRead64(table + 8ULL * (uint64_t)fd, &fileproc)) {
         close(fd);
+        if (note) *note = @"fd_ofiles[fd] unreadable";
+        return 0;
+    }
+    fileproc = PACStrip(fileproc);
+    if (!IsKernelPointer(fileproc)) {
+        close(fd);
+        if (note) *note = [NSString stringWithFormat:
+            @"fd_ofiles[%d] = 0x%llx is not a fileproc", fd,
+            (unsigned long long)fileproc];
         return 0;
     }
 
     uint64_t fpglob = 0;
-    if (!KRead64(fileproc + kOffFileprocFpGlob, &fpglob)) { close(fd); return 0; }
+    if (!KRead64(fileproc + kOffFileprocFpGlob, &fpglob)) {
+        close(fd);
+        if (note) *note = @"fp_glob unreadable";
+        return 0;
+    }
     fpglob = PACStrip(fpglob);
-    if (!IsKernelPointer(fpglob)) { close(fd); return 0; }
+    if (!IsKernelPointer(fpglob)) {
+        close(fd);
+        if (note) *note = [NSString stringWithFormat:
+            @"fp_glob 0x%llx is not a kernel pointer", (unsigned long long)fpglob];
+        return 0;
+    }
 
     uint64_t vnode = 0;
-    if (!KRead64(fpglob + kOffFileglobFgData, &vnode)) { close(fd); return 0; }
-    close(fd);
+    if (!KRead64(fpglob + kOffFileglobFgData, &vnode)) {
+        close(fd);
+        if (note) *note = @"fg_data unreadable";
+        return 0;
+    }
     vnode = PACStrip(vnode);
-    return IsKernelPointer(vnode) ? vnode : 0;
+    close(fd);
+    if (!IsKernelPointer(vnode)) {
+        if (note) *note = [NSString stringWithFormat:
+            @"fg_data 0x%llx is not a vnode", (unsigned long long)vnode];
+        return 0;
+    }
+    return vnode;
+}
+
+/// Mirrors lara's getvnodefor(): fd -> fileproc -> fp_glob -> fg_data.
+static uint64_t VnodeForPath(const char *path) {
+    return VnodeForPathAnnotated(path, NULL);
+}
+
+static uint64_t FsNodeForPathAnnotated(const char *path, NSString **note) {
+    uint64_t vnode = VnodeForPathAnnotated(path, note);
+    if (!vnode) return 0;
+    uint64_t fsnode = 0;
+    if (!KRead64(vnode + kOffVnodeVData, &fsnode)) {
+        if (note) *note = @"v_data unreadable";
+        return 0;
+    }
+    fsnode = PACStrip(fsnode);
+    if (!IsKernelPointer(fsnode)) {
+        if (note) *note = [NSString stringWithFormat:
+            @"v_data 0x%llx is not an fsnode", (unsigned long long)fsnode];
+        return 0;
+    }
+    return fsnode;
 }
 
 static uint64_t FsNodeForPath(const char *path) {
-    uint64_t vnode = VnodeForPath(path);
-    if (!vnode) return 0;
-    uint64_t fsnode = 0;
-    if (!KRead64(vnode + kOffVnodeVData, &fsnode)) return 0;
-    fsnode = PACStrip(fsnode);
-    return IsKernelPointer(fsnode) ? fsnode : 0;
+    return FsNodeForPathAnnotated(path, NULL);
 }
 
 NSString *XFKernelDescribeSession(void) {
@@ -329,6 +403,92 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
 
     gSessionReady = YES;
     return nil;
+}
+
+/// One inspection of one path: walk it, then check the uid the kernel reports
+/// against the uid stat(2) reports. The two are measured by different routes -
+/// one through the chain being tested, one through the filesystem - so agreement
+/// is evidence about the chain, not a restatement of it.
+static void InspectOne(NSMutableString *report, const char *path,
+                       NSString *label) {
+    struct stat expect;
+    if (lstat(path, &expect) != 0) {
+        [report appendFormat:@"\n%@: %s — lstat failed (errno %d)\n",
+            label, path, errno];
+        return;
+    }
+
+    NSString *note = nil;
+    uint64_t fsnode = FsNodeForPathAnnotated(path, &note);
+    [report appendFormat:@"\n%@: %s\n", label, path];
+    [report appendFormat:@"  stat says uid=%u gid=%u mode=%04o dev=%ju ino=%ju\n",
+        expect.st_uid, expect.st_gid, (unsigned)(expect.st_mode & 07777),
+        (uintmax_t)expect.st_dev, (uintmax_t)expect.st_ino];
+
+    if (!fsnode) {
+        [report appendFormat:@"  walk failed: %@\n", note ?: @"unknown"];
+        return;
+    }
+
+    uint32_t kernelUid = 0, kernelGid = 0, kernelMode = 0;
+    BOOL haveUid = KRead32(fsnode + offsetof(struct apfs_fsnode, uid), &kernelUid);
+    BOOL haveGid = KRead32(fsnode + offsetof(struct apfs_fsnode, gid), &kernelGid);
+    BOOL haveMode = KRead32(fsnode + offsetof(struct apfs_fsnode, mode), &kernelMode);
+
+    [report appendFormat:@"  fsnode 0x%llx -> uid=%s gid=%s mode=%s\n",
+        (unsigned long long)fsnode,
+        haveUid ? [[NSString stringWithFormat:@"%u", kernelUid] UTF8String] : "?",
+        haveGid ? [[NSString stringWithFormat:@"%u", kernelGid] UTF8String] : "?",
+        haveMode ? [[NSString stringWithFormat:@"%04o", kernelMode] UTF8String] : "?"];
+
+    // The verdict the whole design rests on.
+    if (haveUid && haveGid) {
+        if (kernelUid == expect.st_uid && kernelGid == expect.st_gid) {
+            [report appendString:@"  VERDICT: chain agrees with stat — layout and "
+                                   @"object identity both hold for this path\n"];
+        } else {
+            [report appendFormat:@"  VERDICT: MISMATCH (kernel %u/%u vs stat %u/%u) — "
+                @"the chain reaches the wrong object or the offsets are wrong; "
+                @"no write may follow\n",
+                kernelUid, kernelGid, expect.st_uid, expect.st_gid];
+        }
+    } else {
+        [report appendString:@"  VERDICT: uid/gid unreadable — no conclusion\n"];
+    }
+}
+
+NSString *XFKernelInspectPath(const char *path) {
+    NSMutableString *report = [NSMutableString string];
+
+    if (!krw_is_ready()) {
+        [report appendString:@"not run: no live KRW session"];
+        return report;
+    }
+    if (!gSelfProc) {
+        [report appendString:@"not run: no self proc (Acquire Access must report "
+                              @"one first)"];
+        return report;
+    }
+
+    [report appendFormat:@"session slide=0x%llx proc=0x%llx",
+        (unsigned long long)krw_info().kernelSlide,
+        (unsigned long long)gSelfProc];
+
+    InspectOne(report, path, @"target");
+
+    // A second walk over something this process provably owns. If both paths
+    // agree with their stat(), one lucky pointer cannot have carried the test.
+    NSURL *documents = [NSFileManager.defaultManager
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSString *reference = [documents URLByAppendingPathComponent:
+        @"xattrfix27.log"].path;
+    if (reference.length) {
+        InspectOne(report, reference.fileSystemRepresentation,
+                   @"reference (this app's own file)");
+    }
+
+    [report appendFormat:@"\nNo kernel write was performed by this inspection."];
+    return report;
 }
 
 int XFKernelOwnPath(const char *path, uid_t uid, gid_t gid,

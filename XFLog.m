@@ -89,8 +89,8 @@ void XFLogOpen(void) {
     size_t versionSize = sizeof version - 1;
     sysctlbyname("kern.osversion", version, &versionSize, NULL, 0);
 
-    // The verdict has to be read before this session's header lands, otherwise
-    // it would be judging its own output.
+    // Read the verdict before this session's header lands, otherwise the
+    // backwards search finds the header just written and judges its own output.
     const BOOL clean = XFLogPreviousRunEndedCleanly();
     XFLogMarker(@"=== session start pid=%d uptime=%.1fs boot=%s device=%s build=%s",
                 getpid(), NowNanoseconds() / 1e9, boot, machine, version);
@@ -113,16 +113,29 @@ static NSString *ReadWhole(NSString *path) {
 /// The previous session counts as finished only when it stopped on a marker
 /// this app writes on purpose. Anything else - the last line being a kread
 /// marker, say - means the process never got to write its own ending.
+///
+/// Judgment is scoped to whole sessions: everything after the *last* start
+/// marker belongs to a run that is still going (or is this very call), so the
+/// previous run is the block between the second-to-last and the last start.
 BOOL XFLogPreviousRunEndedCleanly(void) {
     NSString *contents = ReadWhole(XFLogPath());
     if (!contents.length) return YES;   // nothing before this one
 
-    NSRange start = [contents rangeOfString:@"=== session start"
-                                    options:NSBackwardsSearch];
-    if (start.location == NSNotFound) return YES;
-    NSString *body = [contents substringFromIndex:NSMaxRange(start)];
+    const NSString *const startTag = @"=== session start";
+    NSRange lastStart = [contents rangeOfString:startTag
+                                        options:NSBackwardsSearch];
+    if (lastStart.location == NSNotFound) return YES;
 
-    for (NSString *line in [[body componentsSeparatedByString:@"\n"]
+    NSString *beforeLast = [contents substringToIndex:lastStart.location];
+    NSRange previousStart = [beforeLast rangeOfString:startTag
+                                             options:NSBackwardsSearch];
+    // A single session in the file, and it is the one just opened: nothing to
+    // judge yet, so do not claim a crash.
+    if (previousStart.location == NSNotFound) return YES;
+
+    NSString *previousBody = [beforeLast substringFromIndex:
+        NSMaxRange(previousStart)];
+    for (NSString *line in [[previousBody componentsSeparatedByString:@"\n"]
             reverseObjectEnumerator]) {
         if (!line.length) continue;
         if ([line containsString:@"=== session end"]) return YES;
@@ -135,10 +148,19 @@ BOOL XFLogPreviousRunEndedCleanly(void) {
 NSString *XFLogPreviousTail(NSUInteger lines) {
     NSString *contents = ReadWhole(XFLogPath());
     if (!contents.length) return nil;
-    // Only the part before this session's header, i.e. the run that died.
-    NSRange own = [contents rangeOfString:@"=== session start"
-                                  options:NSBackwardsSearch];
-    if (own.location != NSNotFound) contents = [contents substringToIndex:own.location];
+    // Everything before the *last* start belongs to earlier runs; taking the
+    // block between the last two starts isolates the run that died.
+    NSRange lastStart = [contents rangeOfString:@"=== session start"
+                                        options:NSBackwardsSearch];
+    if (lastStart.location != NSNotFound) {
+        contents = [contents substringToIndex:lastStart.location];
+        NSRange previousStart = [contents rangeOfString:@"=== session start"
+                                                options:NSBackwardsSearch];
+        if (previousStart.location != NSNotFound) {
+            contents = [contents substringFromIndex:
+                NSMaxRange(previousStart)];
+        }
+    }
     NSArray<NSString *> *all = [contents componentsSeparatedByString:@"\n"];
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
     for (NSString *line in all.reverseObjectEnumerator) {

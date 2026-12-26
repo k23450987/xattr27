@@ -164,7 +164,7 @@ static NSURL *StateURL(NSString *name) {
     for (NSArray *spec in @[
              @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
              @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
-             @[ @"Probe Write Model", NSStringFromSelector(@selector(probeWriteModel:)) ],
+             @[ @"Inspect Chain (read-only)", NSStringFromSelector(@selector(inspectChain:)) ],
              @[ @"Share Log File", NSStringFromSelector(@selector(shareLog:)) ],
          ]) {
         [self.buttons addArrangedSubview:[self makeButton:spec[0]
@@ -187,7 +187,7 @@ static NSURL *StateURL(NSString *name) {
         [column.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [column.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [column.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [self.buttons.heightAnchor constraintEqualToConstant:180],
+        [self.buttons.heightAnchor constraintEqualToConstant:220],
     ]];
 
     // The log keeps a usable height while both panes stay in the layout, so
@@ -503,22 +503,32 @@ static NSURL *StateURL(NSString *name) {
     });
 }
 
-- (IBAction)probeWriteModel:(id)sender {
+- (IBAction)inspectChain:(id)sender {
     XFAppRecord *target = nil;
     for (XFAppRecord *record in self.records) {
         if (record.state != XFBypassStateBypassed) { target = record; break; }
     }
     if (!target) {
-        [self appendLog:@"probe needs at least one non-bypassed app"];
+        [self appendLog:@"inspect needs at least one non-bypassed app"];
         return;
     }
+    if (!krw_is_ready()) {
+        [self appendLog:@"inspect needs a live session: tap Acquire Access first. "
+                          @"It reads only and writes nothing."];
+        return;
+    }
+    if (self.busy) return;
+    self.busy = YES;
     [self switchToLogPane];
-    [self appendLog:[NSString stringWithFormat:@"probing %@ …", target.bundlePath]];
+    XFLogMarker(@"inspect: read-only chain check on %@", target.bundlePath);
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *report = [XFScanner probeWriteModelAtBundle:target.bundlePath];
+        NSString *report = XFKernelInspectPath(target.bundlePath.fileSystemRepresentation);
         for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
-            [self appendLog:line];
+            if (line.length) [self appendLog:line];
         }
+        XFLogMarker(@"inspect: done (nothing was written)");
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
     });
 }
 
