@@ -19,6 +19,7 @@
 #import "terminus/krw/krw.h"
 #import "terminus/krw/sandbox_token.h"
 
+#import <stdint.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
 
@@ -57,8 +58,6 @@ static NSURL *StateURL(NSString *name) {
 @property (nonatomic, copy) NSArray<XFAppRecord *> *records;
 @property (nonatomic, assign) BOOL tokensReady;
 @property (nonatomic, assign) BOOL busy;
-@property (nonatomic, strong) id backgroundObserver;
-@property (nonatomic, strong) id foregroundObserver;
 @property (nonatomic, assign) NSInteger visiblePane;
 /// Our own proc, as reported by Terminus while it walks allproc for the sandbox
 /// patch. Reusing it keeps the chown pass to a handful of kernel reads.
@@ -87,10 +86,19 @@ static NSURL *StateURL(NSString *name) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"3-App Bypass";
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemAction
-                             target:self
-                             action:@selector(shareLog:)];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"Close Session"
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(closeSession:)];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:
+            UIBarButtonSystemItemAction target:self action:@selector(shareLog:)],
+        [[UIBarButtonItem alloc] initWithTitle:@"Evidence"
+                                          style:UIBarButtonItemStylePlain
+                                         target:self
+                                         action:@selector(collectEvidence:)],
+    ];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.logText = [NSMutableString string];
     self.visiblePane = 1;   // open on the app list; the log is one tap away
@@ -166,8 +174,8 @@ static NSURL *StateURL(NSString *name) {
     NSArray<NSArray<NSArray<NSString *> *> *> *rows = @[
         @[ @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
            @[ @"Inspect Chain", NSStringFromSelector(@selector(inspectChain:)) ] ],
-        @[ @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
-           @[ @"Collect Evidence", NSStringFromSelector(@selector(collectEvidence:)) ] ],
+        @[ @[ @"Dump Proc Layout", NSStringFromSelector(@selector(dumpProcLayout:)) ],
+           @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ] ],
     ];
     UIStackView *buttonRows = [[UIStackView alloc] initWithFrame:CGRectZero];
     buttonRows.axis = UILayoutConstraintAxisVertical;
@@ -516,6 +524,30 @@ static NSURL *StateURL(NSString *name) {
             self.busy = NO;
             [self rescan];
         });
+    });
+}
+
+- (IBAction)dumpProcLayout:(id)sender {
+    if (!krw_is_ready()) {
+        [self appendLog:@"dump needs a live session: tap Acquire Access first. "
+                          @"It dereferences nothing, so it cannot follow a bad "
+                          @"pointer."];
+        return;
+    }
+    if (self.busy) return;
+    self.busy = YES;
+    [self switchToLogPane];
+    XFLogMarker(@"dump: proc window around p_fd (no dereferences)");
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // Wide enough to cover both candidate layouts for fd_ofiles, from
+        // before the filedesc to well past it.
+        NSString *report = XFKernelDumpProcWindow(0x00, 0x200);
+        for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
+            if (line.length) [self appendLog:line];
+        }
+        XFLogMarker(@"dump: done (nothing was dereferenced or written)");
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
     });
 }
 

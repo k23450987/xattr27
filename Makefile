@@ -48,10 +48,21 @@ TERMINUS_HWX = read read_h12 write_max write_exact6 zero zero_h12 zero_h18
 xattrfix27_LDFLAGS += $(foreach t,$(TERMINUS_HWX),-Wl,-sectcreate,__HWX,__$(t),$(PWD)/terminus/resources/$(t)_template.hwx)
 xattrfix27_LDFLAGS += -lcompression
 
+# -Wno-format used to be here, and it silenced exactly the class of mistake that
+# crashes an app: a %@ handed a non-object, or a placeholder count that does not
+# match its arguments. Format strings are now checked in this project's own files
+# only - the vendored Terminus sources keep their original flags, because making
+# their warnings fatal would fail the build for code that is not ours.
 APP_CFLAGS = -I$(PWD) -fobjc-arc \
     -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
     -Wno-incompatible-pointer-types -Wno-incompatible-pointer-types-discards-qualifiers \
-    -Wno-deprecated-declarations -Wno-nonportable-include-path -Wno-format
+    -Wno-deprecated-declarations -Wno-nonportable-include-path
+
+XATTRFIX_OWN_FILES = XFAppDelegate.m XFKernel.m XFLog.m XFScanner.m \
+    XFScanViewController.m main.m
+# Warnings, not errors: the diagnostics are wanted in the build log, but turning
+# them fatal would fail the build over a field the compiler merely guesses at.
+$(foreach f,$(XATTRFIX_OWN_FILES),$(eval $(f)_CFLAGS += -Wformat -Wformat-security))
 xattrfix27_CFLAGS = $(APP_CFLAGS)
 xattrfix27_CCFLAGS = $(APP_CFLAGS)
 xattrfix27_OBJCFLAGS = $(APP_CFLAGS)

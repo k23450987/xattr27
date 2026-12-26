@@ -9,6 +9,8 @@
 
 #import <errno.h>
 #import <fcntl.h>
+#import <inttypes.h>
+#import <stdint.h>
 #import <string.h>
 #import <sys/stat.h>
 #import <sys/xattr.h>

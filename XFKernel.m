@@ -10,7 +10,11 @@
 
 #import <errno.h>
 #import <fcntl.h>
+#import <inttypes.h>
+#import <limits.h>
 #import <stddef.h>
+#import <stdint.h>
+#import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -292,11 +296,6 @@ static uint64_t VnodeForPathAnnotated(const char *path, NSString **note) {
     return vnode;
 }
 
-/// Mirrors lara's getvnodefor(): fd -> fileproc -> fp_glob -> fg_data.
-static uint64_t VnodeForPath(const char *path) {
-    return VnodeForPathAnnotated(path, NULL);
-}
-
 static uint64_t FsNodeForPathAnnotated(const char *path, NSString **note) {
     uint64_t vnode = VnodeForPathAnnotated(path, note);
     if (!vnode) return 0;
@@ -393,6 +392,91 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
     return nil;
 }
 
+NSString *XFKernelDumpProcWindow(uint64_t offset, uint64_t length) {
+    NSMutableString *report = [NSMutableString string];
+    if (!krw_is_ready()) {
+        [report appendString:@"not run: no live KRW session"];
+        return report;
+    }
+    if (!gSelfProc) {
+        [report appendString:@"not run: no self proc"];
+        return report;
+    }
+    const uint64_t window = length ? length : 0x100;
+    [report appendFormat:@"proc=0x%llx window=+0x%llx..+0x%llx (nothing is "
+                           @"dereferenced)\n",
+        (unsigned long long)gSelfProc, (unsigned long long)offset,
+        (unsigned long long)(offset + window)];
+
+    // Read the whole window in one call so the report cannot be half a dump if
+    // the transport starts failing partway. Bound first, then declare the
+    // buffer, so no read can be sized past it.
+    if (window > 0x200) return @"requested window is too large (max 0x200)";
+    uint8_t bytes[0x200];
+    if (krw_kreadbuf(gSelfProc + offset, bytes, (size_t)window) != KRWStatusOK) {
+        [report appendFormat:@"read failed: %@ — the transport is not reliable "
+            @"here, so no conclusion can be drawn", krw_last_error()];
+        return report;
+    }
+
+    for (uint64_t at = 0; at < window; at += 8) {
+        uint64_t value = 0;
+        memcpy(&value, bytes + at, sizeof value);
+        uint64_t normalised = value | 0x0f00000000000000ULL;
+        const BOOL pointer = normalised >= 0xfffffe0000000000ULL &&
+                             normalised < 0xfffffffffffff000ULL;
+        [report appendFormat:@"  +0x%03llx  %016llx  %@\n",
+            (unsigned long long)(offset + at), (unsigned long long)value,
+            pointer ? @"<kernel pointer>" :
+                (value < 0x100000 ? @"<small int>" : @"")];
+    }
+
+    // Now decode it rather than leaving the reader to squint. struct filedesc
+    // puts fd_nfiles, fd_afterlast and fd_freefile together as three consecutive
+    // 32-bit ints, with fd_ofiles (a pointer) after them; whether an extra six
+    // counters sit in between depends on CONFIG_PROC_RESOURCE_LIMITS, which is
+    // exactly the uncertainty that has been crashing this walk.
+    [report appendString:@"\nfd-table signature scan:\n"];
+    unsigned found = 0;
+    for (uint64_t at = 0; at + 32 <= window; at += 4) {
+        uint32_t a = 0, b = 0, c = 0;
+        memcpy(&a, bytes + at, 4);
+        memcpy(&b, bytes + at + 4, 4);
+        memcpy(&c, bytes + at + 8, 4);
+        // A plausible filedesc: a capacity above the four descriptors we know
+        // are open, a high-water mark between that and the capacity, and a next
+        // free slot somewhere in the same range.
+        const BOOL plausible = a >= 5 && a <= 0x10000 &&
+                               b >= 1 && b <= a &&
+                               c >= 0 && c <= b;
+        if (!plausible) continue;
+        // fd_ofiles is a pointer 0x18 after those three ints (0x28 - 0x10 for the
+        // non-limits layout) or 0x30 after them (0x40 - 0x10 with the counters).
+        for (uint64_t extra = 0x18; extra <= 0x30; extra += 8) {
+            if (at + 12 + extra > window) continue;
+            uint64_t candidate = 0;
+            memcpy(&candidate, bytes + at + 12 + extra, 8);
+            uint64_t norm = candidate | 0x0f00000000000000ULL;
+            if (norm < 0xfffffe0000000000ULL || norm >= 0xfffffffffffff000ULL) {
+                continue;
+            }
+            [report appendFormat:
+                @"  three ints %u/%u/%u at +0x%03llx, pointer 0x%llx at +0x%03llx "
+                 @"-> fd_ofiles offset inside filedesc would be 0x%llx\n",
+                a, b, c, (unsigned long long)(offset + at),
+                (unsigned long long)candidate,
+                (unsigned long long)(offset + at + 12 + extra),
+                (unsigned long long)(at + 12 + extra)];
+            ++found;
+        }
+    }
+    if (!found) {
+        [report appendString:@"  none found: either the window missed the "
+                               @"filedesc, or these offsets are wrong too\n"];
+    }
+    return report;
+}
+
 /// One inspection of one path: walk it, then check the uid the kernel reports
 /// against the uid stat(2) reports. The two are measured by different routes -
 /// one through the chain being tested, one through the filesystem - so agreement
@@ -423,11 +507,17 @@ static void InspectOne(NSMutableString *report, const char *path,
     BOOL haveGid = KRead32(fsnode + offsetof(struct apfs_fsnode, gid), &kernelGid);
     BOOL haveMode = KRead32(fsnode + offsetof(struct apfs_fsnode, mode), &kernelMode);
 
+    // Plain buffers rather than -UTF8String: that returns a pointer into an
+    // autoreleased string, so three of them in one variadic call is a lifetime
+    // question that does not need to be asked.
+    char uidText[16] = "?";
+    char gidText[16] = "?";
+    char modeText[16] = "?";
+    if (haveUid) snprintf(uidText, sizeof uidText, "%u", kernelUid);
+    if (haveGid) snprintf(gidText, sizeof gidText, "%u", kernelGid);
+    if (haveMode) snprintf(modeText, sizeof modeText, "%04o", kernelMode);
     [report appendFormat:@"  fsnode 0x%llx -> uid=%s gid=%s mode=%s\n",
-        (unsigned long long)fsnode,
-        haveUid ? [[NSString stringWithFormat:@"%u", kernelUid] UTF8String] : "?",
-        haveGid ? [[NSString stringWithFormat:@"%u", kernelGid] UTF8String] : "?",
-        haveMode ? [[NSString stringWithFormat:@"%04o", kernelMode] UTF8String] : "?"];
+        (unsigned long long)fsnode, uidText, gidText, modeText];
 
     // The verdict the whole design rests on.
     if (haveUid && haveGid) {

@@ -7,6 +7,8 @@
 
 #import <fcntl.h>
 #import <stdarg.h>
+#import <stdint.h>
+#import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
