@@ -87,6 +87,10 @@ static NSURL *StateURL(NSString *name) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"3-App Bypass";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                             target:self
+                             action:@selector(shareLog:)];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
     self.logText = [NSMutableString string];
     self.visiblePane = 1;   // open on the app list; the log is one tap away
@@ -157,20 +161,31 @@ static NSURL *StateURL(NSString *name) {
     self.tableView.estimatedRowHeight = 58.0;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.buttons = [[UIStackView alloc] initWithFrame:CGRectZero];
-    self.buttons.axis = UILayoutConstraintAxisVertical;
-    self.buttons.spacing = 8.0;
-    self.buttons.distribution = UIStackViewDistributionFillEqually;
-    self.buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    for (NSArray *spec in @[
-             @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
-             @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
-             @[ @"Collect Evidence", NSStringFromSelector(@selector(collectEvidence:)) ],
-             @[ @"Share Log File", NSStringFromSelector(@selector(shareLog:)) ],
-         ]) {
-        [self.buttons addArrangedSubview:[self makeButton:spec[0]
-                                                   action:NSSelectorFromString(spec[1])]];
+    // Two rows of two. Four stacked buttons ate the log's height, and with five
+    // in one column the log became unusable on a phone.
+    NSArray<NSArray<NSArray<NSString *> *> *> *rows = @[
+        @[ @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
+           @[ @"Inspect Chain", NSStringFromSelector(@selector(inspectChain:)) ] ],
+        @[ @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
+           @[ @"Collect Evidence", NSStringFromSelector(@selector(collectEvidence:)) ] ],
+    ];
+    UIStackView *buttonRows = [[UIStackView alloc] initWithFrame:CGRectZero];
+    buttonRows.axis = UILayoutConstraintAxisVertical;
+    buttonRows.spacing = 8.0;
+    buttonRows.distribution = UIStackViewDistributionFillEqually;
+    buttonRows.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSArray<NSArray<NSString *> *> *row in rows) {
+        UIStackView *line = [[UIStackView alloc] initWithFrame:CGRectZero];
+        line.axis = UILayoutConstraintAxisHorizontal;
+        line.spacing = 8.0;
+        line.distribution = UIStackViewDistributionFillEqually;
+        for (NSArray<NSString *> *spec in row) {
+            [line addArrangedSubview:[self makeButton:spec[0]
+                                               action:NSSelectorFromString(spec[1])]];
+        }
+        [buttonRows addArrangedSubview:line];
     }
+    self.buttons = buttonRows;
 
     UIStackView *column = [[UIStackView alloc] initWithFrame:CGRectZero];
     column.axis = UILayoutConstraintAxisVertical;
@@ -188,7 +203,7 @@ static NSURL *StateURL(NSString *name) {
         [column.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [column.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [column.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [self.buttons.heightAnchor constraintEqualToConstant:220],
+        [self.buttons.heightAnchor constraintEqualToConstant:96],
     ]];
 
     // The log keeps a usable height while both panes stay in the layout, so
