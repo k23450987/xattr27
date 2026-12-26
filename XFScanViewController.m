@@ -129,9 +129,11 @@ static NSURL *StateURL(NSString *name) {
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens =
             krw_sandbox_issue_tokens(@[ @"/", @"/private/var" ], logger, &failure);
-        int closed = krw_deinit();
+
+        // The session stays open on purpose. Issuing tokens needs it, but so
+        // does the chown pass that has to run before removexattr; closing here
+        // would leave every later step with no kernel access at all.
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self appendLog:[NSString stringWithFormat:@"krw_deinit=%d", closed]];
             self.navigationItem.rightBarButtonItem.enabled = YES;
 
             if (!tokens.count) {
@@ -157,8 +159,13 @@ static NSURL *StateURL(NSString *name) {
             }
             self.tokensReady = consumed && [XFScanner hasBundleAccess];
             [self appendLog:self.tokensReady
-                ? @"sandbox tokens in effect"
+                ? @"sandbox tokens in effect (session kept open for chown)"
                 : @"tokens issued but the bundle root is still closed"];
+
+            [self appendLog:XFKernelDescribeSession()];
+            NSString *armed = XFKernelBeginChown();
+            [self appendLog:armed ? [@"chown pass NOT armed: " stringByAppendingString:armed]
+                                 : @"chown pass armed"];
             if (self.tokensReady) [self rescan];
         });
     });
@@ -238,6 +245,19 @@ static NSURL *StateURL(NSString *name) {
     [self presentViewController:confirm animated:YES completion:nil];
 }
 
+- (IBAction)closeSession:(id)sender {
+    if (!krw_is_ready()) {
+        [self appendLog:@"no live session to close"];
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int closed = krw_deinit();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendLog:[NSString stringWithFormat:@"krw_deinit=%d", closed]];
+        });
+    });
+}
+
 - (IBAction)probeWriteModel:(id)sender {
     XFAppRecord *target = nil;
     for (XFAppRecord *record in self.records) {
@@ -263,21 +283,37 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
 
-    NSUInteger succeeded = 0;
+    if (!krw_is_ready()) {
+        [self appendLog:@"aborted: no live KRW session, so uid/gid cannot be "
+                          @"rewritten. Tap Acquire Access first."];
+        return;
+    }
+
     NSString *armed = XFKernelBeginChown();
     [self appendLog:[XFKernelDescribeSession() stringByAppendingString:
                      armed ? @" — chown pass NOT armed" : @" — chown pass armed"]];
-    if (armed) [self appendLog:armed];
-
-    for (XFAppRecord *record in targets) {
-        NSString *detail = nil;
-        XFBypassState after = [XFScanner bypassRecord:record detail:&detail];
-        [self appendLog:[NSString stringWithFormat:@"%@ — %@", record.displayName, detail]];
-        if (after == XFBypassStateBypassed) succeeded++;
+    if (armed) {
+        [self appendLog:armed];
+        return;
     }
-    [self appendLog:[NSString stringWithFormat:@"done: %lu/%lu now bypassed",
-                     (unsigned long)succeeded, (unsigned long)targets.count]];
-    [self rescan];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger succeeded = 0;
+        for (XFAppRecord *record in targets) {
+            NSString *detail = nil;
+            XFBypassState after = [XFScanner bypassRecord:record detail:&detail];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self appendLog:[NSString stringWithFormat:@"%@ — %@",
+                                 record.displayName, detail]];
+            });
+            if (after == XFBypassStateBypassed) succeeded++;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendLog:[NSString stringWithFormat:@"done: %lu/%lu now bypassed",
+                             (unsigned long)succeeded, (unsigned long)targets.count]];
+            [self rescan];
+        });
+    });
 }
 
 - (void)appendLog:(NSString *)line {
@@ -360,7 +396,7 @@ titleForHeaderInSection:(NSInteger)section {
 viewForFooterInSection:(NSInteger)section {
     if (section != 1) return nil;
     UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0,
-        tableView.bounds.size.width, 176)];
+        tableView.bounds.size.width, 220)];
     UIStackView *stack = [[UIStackView alloc] initWithFrame:
         UIEdgeInsetsInsetRect(container.bounds, UIEdgeInsetsMake(8, 16, 8, 16))];
     stack.axis = UILayoutConstraintAxisVertical;
@@ -371,6 +407,7 @@ viewForFooterInSection:(NSInteger)section {
         [self makeButton:@"Acquire Access" action:@selector(acquireAccess:)],
         [self makeButton:@"Probe Write Model" action:@selector(probeWriteModel:)],
         [self makeButton:@"Remove Attribute" action:@selector(applyToCountedApps:)],
+        [self makeButton:@"Close Session" action:@selector(closeSession:)],
     ];
     for (UIButton *button in buttons) [stack addArrangedSubview:button];
     [container addSubview:stack];
@@ -388,7 +425,7 @@ viewForFooterInSection:(NSInteger)section {
 
 - (CGFloat)tableView:(UITableView *)tableView
 heightForFooterInSection:(NSInteger)section {
-    return section == 1 ? 176.0 : 0.0;
+    return section == 1 ? 220.0 : 0.0;
 }
 
 @end
