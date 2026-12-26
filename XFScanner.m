@@ -8,7 +8,9 @@
 #import "XFScanner.h"
 
 #import <errno.h>
+#import <fcntl.h>
 #import <string.h>
+#import <sys/stat.h>
 #import <sys/xattr.h>
 #import <unistd.h>
 

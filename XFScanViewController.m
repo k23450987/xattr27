@@ -20,6 +20,7 @@
 #import "terminus/krw/sandbox_token.h"
 
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 extern int64_t sandbox_extension_consume(const char *token);
 
