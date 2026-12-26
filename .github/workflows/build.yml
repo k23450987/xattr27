@@ -1,12 +1,12 @@
 name: build
 
+# Tag-driven on purpose: commit pushes are not used to start builds here.
+# Cut a release with `git tag v1.0.0 && git push origin v1.0.0`, or run it
+# manually from the Actions tab.
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-  pull_request:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       runner:
@@ -21,6 +21,13 @@ on:
         description: 'Theos branch or tag'
         required: false
         default: 'master'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   ipa:
