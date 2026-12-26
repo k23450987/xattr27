@@ -99,11 +99,21 @@ struct apfs_fsnode {
 
 // Kernel offsets, from lara's kexploit/offsets.m 26.0+ block, which 27.0-27.2
 // uses unchanged. Validated at runtime against stat(2) before any write.
+// Measured on this device rather than carried over, after three panics from
+// trusting an offset that had never been executed on 27.x. The dump of proc
+// +0xc0..0x1c0 showed three consecutive ints 50 / 4 / 4 - fd_nfiles,
+// fd_afterlast, fd_freefile - at +0xe4, and struct filedesc places them at
+// base+0x14, so p_fd is 0xd0. fd_ofiles then sits at base+0x28 and fd_cdir at
+// base+0x48, where the dump shows a plain tagged pointer.
 static const uint32_t kOffProcPFd = 0xd0;
-static const uint32_t kOffFiledescFdOfiles = 0x28;
+// Kept for the record but no longer used: fd_ofiles is PAC-signed, so reaching
+// the vnode through fd_cdir avoids that class of mistake entirely. Marked unused
+// so the compiler does not complain about a deliberately retained constant.
+static const uint32_t kOffFiledescFdOfiles __attribute__((unused)) = 0x28;
 static const uint32_t kOffFiledescFdCdir = 0x48;
-static const uint32_t kOffFileprocFpGlob = 0x10;
-static const uint32_t kOffFileglobFgData = 0x38;
+static const uint32_t kOffFsnodeIno = 8;   // struct apfs_fsnode { type; pad[7]; ino; }
+static const uint32_t kOffFileprocFpGlob __attribute__((unused)) = 0x10;
+static const uint32_t kOffFileglobFgData __attribute__((unused)) = 0x38;
 static const uint32_t kOffVnodeVData = 0xe0;
 
 static BOOL gSessionReady;
@@ -198,99 +208,57 @@ static BOOL KWrite32(uint64_t address, uint32_t value) {
 /// failing hop named in `note`. Used by both the read-only inspection and the
 /// chown pass, so a diagnosis can never describe a different path than the one
 /// the write would take.
+/// The bundle's vnode, obtained through fd_cdir instead of fd_ofiles.
+///
+/// fd_cdir is what "the current directory" points at, so opening the bundle,
+/// fchdir'ing into it and reading that field gives the vnode directly. The path
+/// through fd_ofiles would be shorter, but fd_ofiles is declared
+/// XNU_PTRAUTH_SIGNED_PTR - a PAC-signed pointer - and stripping it needs XPACI
+/// with the right key, which is exactly what went wrong three times: XPACD left
+/// signature bits in place, the result looked like a kernel address, and
+/// dereferencing it panicked the machine. fd_cdir is an ordinary tagged
+/// pointer, so it can be range-checked before use and the whole class of
+/// mistake disappears.
 static uint64_t VnodeForPathAnnotated(const char *path, NSString **note) {
-    uint64_t proc = gSelfProc;
-    if (!proc || !IsKernelPointer(proc)) {
+    if (!gSelfProc || !IsKernelPointer(gSelfProc)) {
         if (note) *note = @"no proc address";
         return 0;
     }
 
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        // Directories reachable only through x permission still resolve via
-        // the cwd vnode, and cwd is restored immediately afterwards.
-        XFLogMarker(@"walk: open failed (%d), falling back to fd_cdir", errno);
-        char saved[PATH_MAX];
-        BOOL haveSaved = getcwd(saved, sizeof saved) != NULL;
-        if (chdir(path) != 0) {
-            if (note) *note = [NSString stringWithFormat:@"open and chdir both "
-                @"failed for %s (errno %d)", path, errno];
-            return 0;
-        }
-        uint64_t vnode = 0;
-        BOOL ok = KRead64(proc + kOffProcPFd + kOffFiledescFdCdir, &vnode);
-        vnode = PACStrip(vnode);
-        if (haveSaved) chdir(saved);
-        if (ok && IsKernelPointer(vnode)) return vnode;
-        if (note) *note = @"fd_cdir hop did not yield a vnode";
-        return 0;
-    }
-    XFLogMarker(@"walk: %s opened as fd %d", path, fd);
-
-    // p_fd is an embedded struct, not a pointer. Apple's bsd/sys/proc_internal.h
-    // declares `struct filedesc p_fd;` inside struct proc, so p_fd + fd_ofiles is
-    // a single member of proc and the fd table pointer lives at that address.
-    // Dereferencing proc + p_fd on the way is wrong, and the build before this
-    // one did exactly that.
-    //
-    // Getting this arithmetic right is still NOT established for this build.
-    // The last run read 0x23b47e29ea0cd400 here, which normalises to a
-    // perfectly plausible kernel address and then panicked when dereferenced -
-    // the trap that makes a plausible value worthless as evidence.
-    uint64_t table = 0;
-    if (!KRead64(proc + kOffProcPFd + kOffFiledescFdOfiles, &table)) {
-        close(fd);
-        if (note) *note = @"fd_ofiles unreadable";
-        return 0;
-    }
-    table = PACStrip(table);
-    if (!IsKernelPointer(table)) {
-        close(fd);
+    int bundleFD = open(path, O_RDONLY);
+    if (bundleFD < 0) {
         if (note) *note = [NSString stringWithFormat:
-            @"fd_ofiles 0x%llx is not a kernel pointer", (unsigned long long)table];
+            @"open failed for %s (errno %d)", path, errno];
         return 0;
     }
-
-    uint64_t fileproc = 0;
-    if (!KRead64(table + 8ULL * (uint64_t)fd, &fileproc)) {
-        close(fd);
-        if (note) *note = @"fd_ofiles[fd] unreadable";
-        return 0;
-    }
-    fileproc = PACStrip(fileproc);
-    if (!IsKernelPointer(fileproc)) {
-        close(fd);
+    // Remember where we were before moving: an unrestored cwd would quietly
+    // change the meaning of every relative path the app opens later.
+    int savedFD = open(".", O_RDONLY);
+    if (savedFD < 0 || fchdir(bundleFD) != 0) {
         if (note) *note = [NSString stringWithFormat:
-            @"fd_ofiles[%d] = 0x%llx is not a fileproc", fd,
-            (unsigned long long)fileproc];
-        return 0;
-    }
-
-    uint64_t fpglob = 0;
-    if (!KRead64(fileproc + kOffFileprocFpGlob, &fpglob)) {
-        close(fd);
-        if (note) *note = @"fp_glob unreadable";
-        return 0;
-    }
-    fpglob = PACStrip(fpglob);
-    if (!IsKernelPointer(fpglob)) {
-        close(fd);
-        if (note) *note = [NSString stringWithFormat:
-            @"fp_glob 0x%llx is not a kernel pointer", (unsigned long long)fpglob];
+            @"could not enter %s (errno %d)", path, errno];
+        if (savedFD >= 0) close(savedFD);
+        close(bundleFD);
         return 0;
     }
 
     uint64_t vnode = 0;
-    if (!KRead64(fpglob + kOffFileglobFgData, &vnode)) {
-        close(fd);
-        if (note) *note = @"fg_data unreadable";
+    BOOL ok = KRead64(gSelfProc + kOffProcPFd + kOffFiledescFdCdir, &vnode);
+    vnode = PACStrip(vnode);
+
+    if (fchdir(savedFD) != 0) {
+        if (note) *note = @"could not restore the working directory";
+    }
+    close(savedFD);
+    close(bundleFD);
+
+    if (!ok) {
+        if (note) *note = @"fd_cdir unreadable";
         return 0;
     }
-    vnode = PACStrip(vnode);
-    close(fd);
     if (!IsKernelPointer(vnode)) {
         if (note) *note = [NSString stringWithFormat:
-            @"fg_data 0x%llx is not a vnode", (unsigned long long)vnode];
+            @"fd_cdir 0x%llx is not a vnode", (unsigned long long)vnode];
         return 0;
     }
     return vnode;
@@ -471,10 +439,24 @@ static void InspectOne(NSMutableString *report, const char *path,
         return;
     }
 
+    // ino first, because it is the only field here that identifies the object
+    // rather than describing it: uid/gid of 33/33 are shared by every bundle on
+    // this volume, so agreeing on them would prove nothing. ino is unique per
+    // filesystem object, and stat(2) reports the same number through a
+    // completely different route.
+    uint64_t kernelIno = 0;
+    BOOL haveIno = KRead64(fsnode + kOffFsnodeIno, &kernelIno);
     uint32_t kernelUid = 0, kernelGid = 0, kernelMode = 0;
     BOOL haveUid = KRead32(fsnode + offsetof(struct apfs_fsnode, uid), &kernelUid);
     BOOL haveGid = KRead32(fsnode + offsetof(struct apfs_fsnode, gid), &kernelGid);
     BOOL haveMode = KRead32(fsnode + offsetof(struct apfs_fsnode, mode), &kernelMode);
+
+    [report appendFormat:@"  fsnode ino: kernel %@ / stat %ju — %@\n",
+        haveIno ? [NSString stringWithFormat:@"%llu", (unsigned long long)kernelIno]
+                : @"unreadable",
+        (uintmax_t)expect.st_ino,
+        haveIno && kernelIno == (uint64_t)expect.st_ino ? @"MATCH"
+            : @"NO MATCH"];
 
     // Plain buffers rather than -UTF8String: that returns a pointer into an
     // autoreleased string, so three of them in one variadic call is a lifetime
@@ -488,19 +470,21 @@ static void InspectOne(NSMutableString *report, const char *path,
     [report appendFormat:@"  fsnode 0x%llx -> uid=%s gid=%s mode=%s\n",
         (unsigned long long)fsnode, uidText, gidText, modeText];
 
-    // The verdict the whole design rests on.
-    if (haveUid && haveGid) {
-        if (kernelUid == expect.st_uid && kernelGid == expect.st_gid) {
-            [report appendString:@"  VERDICT: chain agrees with stat — layout and "
-                                   @"object identity both hold for this path\n"];
-        } else {
-            [report appendFormat:@"  VERDICT: MISMATCH (kernel %u/%u vs stat %u/%u) — "
-                @"the chain reaches the wrong object or the offsets are wrong; "
-                @"no write may follow\n",
-                kernelUid, kernelGid, expect.st_uid, expect.st_gid];
-        }
+    // The verdict. ino decides, because it is the one value that cannot
+    // coincide by accident: matching uid/gid only says both are bundles, while
+    // matching ino says this is *that* bundle.
+    if (haveIno && kernelIno == (uint64_t)expect.st_ino) {
+        [report appendFormat:@"  VERDICT: ino matches (%ju), so the chain reaches "
+            @"this exact object — uid/gid also %@\n",
+            (uintmax_t)expect.st_ino,
+            (haveUid && haveGid && kernelUid == expect.st_uid &&
+             kernelGid == expect.st_gid) ? @"agree" : @"DISAGREE, inspect further"];
+    } else if (haveIno) {
+        [report appendFormat:@"  VERDICT: ino MISMATCH (kernel %llu vs stat %ju) — "
+            @"the chain reached a different object; no write may follow\n",
+            (unsigned long long)kernelIno, (uintmax_t)expect.st_ino];
     } else {
-        [report appendString:@"  VERDICT: uid/gid unreadable — no conclusion\n"];
+        [report appendString:@"  VERDICT: ino unreadable — no conclusion\n"];
     }
 }
 
@@ -553,19 +537,30 @@ int XFKernelOwnPath(const char *path, uid_t uid, gid_t gid,
         return -1;
     }
 
-    // Layout guard: the kernel's uid must agree with stat(2). A mismatch means
-    // the struct offset is wrong and the write would land in another field.
+    // Guard before any write. ino is checked first: uid/gid agree for every
+    // bundle on this volume, so equality there is no evidence at all, whereas
+    // ino comes from the same object only if the whole chain is right. The uid
+    // check is kept as a second gate because uid is the field about to move.
     struct stat before;
+    uint64_t kernelIno = 0;
     uint32_t kernelUid = 0;
-    if (stat(path, &before) != 0 || !KRead32(fsnode + offsetof(struct apfs_fsnode, uid),
-                                             &kernelUid)) {
+    if (stat(path, &before) != 0 ||
+        !KRead64(fsnode + kOffFsnodeIno, &kernelIno) ||
+        !KRead32(fsnode + offsetof(struct apfs_fsnode, uid), &kernelUid)) {
         if (detail) *detail = [NSString stringWithFormat:
             @"could not cross-check %s", path];
         return -1;
     }
+    if (kernelIno != (uint64_t)before.st_ino) {
+        if (detail) *detail = [NSString stringWithFormat:
+            @"ino mismatch on %s (stat %ju, kernel %llu) — this is not the object "
+            @"we think it is; refusing to write",
+            path, (uintmax_t)before.st_ino, (unsigned long long)kernelIno];
+        return -1;
+    }
     if (kernelUid != before.st_uid) {
         if (detail) *detail = [NSString stringWithFormat:
-            @"layout mismatch on %s (stat uid=%u, kernel uid=%u) — refusing to write",
+            @"uid mismatch on %s (stat uid=%u, kernel uid=%u) — refusing to write",
             path, before.st_uid, kernelUid];
         return -1;
     }

@@ -590,9 +590,10 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
     if (!krw_is_ready()) {
-        [self appendLog:@"inspect needs a live session (Acquire Access first). "
-                          @"It reads only, but an unresolved chain can still panic "
-                          @"the kernel, so treat a mismatch as 'stop', not 'retry'."];
+        [self appendLog:@"inspect needs a live session (Acquire Access first). It "
+                          @"reads only; it now walks fd_cdir instead of the PAC-signed "
+                          @"fd_ofiles, and confirms the object by comparing the "
+                          @"fsnode ino against stat before anything is written."];
         return;
     }
     if (self.busy) return;
