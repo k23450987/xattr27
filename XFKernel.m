@@ -104,17 +104,30 @@ static const uint32_t kOffVnodeVData = 0xe0;
 static BOOL gSessionReady;
 static uint64_t gSelfProc;
 static NSString *gSessionNote;
+/// How the allproc walk ended, so a failure on a new build is diagnosable
+/// instead of just "not found".
+static NSString *gWalkNote;
 
 static uint64_t PACStrip(uint64_t raw) {
-    // arm64e pointers carry PAC in the high bits and, on these builds, are
-    // 39-bit VAs with the top 25 bits sign-extended. lara's xpaci equivalent.
-    uint64_t value = raw & 0x7fffffffffULL;
-    if (value & 0x4000000000ULL) value |= 0xffffff8000000000ULL;
-    return value;
+    // XPACD, i.e. strip PAC using the CPU's own address-width/tag configuration
+    // instead of a fixed mask. A fixed 39-bit mask is wrong here: the tagged
+    // form of a kernel pointer on this build is 0xfbfffe29e17dd540, and
+    // masking that to 39 bits yields 0x29e17dd540, which no longer looks like
+    // a kernel address at all. Terminus' sandbox walk uses exactly this
+    // instruction, and it decodes in arm64 as well as arm64e.
+    register uint64_t address __asm__("x0") = raw;
+    __asm__(".long 0xdac147e0" : "+r"(address));
+    return address;
 }
 
 static BOOL IsKernelPointer(uint64_t value) {
-    return value >= 0xffffff8000000000ULL && value < 0xfffffff000000000ULL;
+    // Test the untagged form. A stored pointer may still carry its tag in the
+    // top byte (0xfbff… rather than 0xfffffe…), so a bare range compare rejects
+    // every valid one; OR-ing the tag nibble away and then range-checking is
+    // what Terminus does, and the low bytes are unaffected by the tag so
+    // arithmetic on the pointer keeps working.
+    const uint64_t untagged = value | 0x0f00000000000000ULL;
+    return untagged >= 0xfffffe0000000000ULL && untagged < 0xfffffffffffff000ULL;
 }
 
 static BOOL KRead32(uint64_t address, uint32_t *out) {
@@ -164,16 +177,23 @@ static uint64_t FindSelfProc(void) {
 
     uint64_t proc = 0;
     if (!KRead64(listHead, &proc)) return 0;
+    proc = PACStrip(proc);
+    if (!IsKernelPointer(proc)) return 0;
 
-    for (int i = 0; i < 4096 && IsKernelPointer(proc); i++) {
+    for (int i = 0; i < 4096; i++) {
         uint32_t found = 0;
         if (KRead32(proc + layout.procPidOffset, &found) &&
             (int32_t)found == pid) {
+            gWalkNote = [NSString stringWithFormat:
+                @"proc 0x%llx pid %d (entry %d of allproc)",
+                (unsigned long long)proc, pid, i];
             return proc;
         }
         uint64_t next = 0;
         if (!KRead64(proc, &next)) return 0;   // p_list.le_next at +0
-        proc = PACStrip(next);
+        next = PACStrip(next);
+        if (!IsKernelPointer(next)) return 0;
+        proc = next;
     }
     return 0;
 }
@@ -237,9 +257,10 @@ NSString *XFKernelDescribeSession(void) {
     KRWProcessLayout layout;
     BOOL haveLayout = krw_process_layout(&layout);
     return [NSString stringWithFormat:
-        @"session ready=%d slide=0x%llx caps=0x%llx self_proc=0x%llx "
+        @"session krw=%d chown=%d slide=0x%llx caps=0x%llx self_proc=0x%llx "
         @"layout=%d allproc=0x%llx pd@0x%x",
-        gSessionReady ? 1 : 0, (unsigned long long)info.kernelSlide,
+        krw_is_ready() ? 1 : 0, gSessionReady ? 1 : 0,
+        (unsigned long long)info.kernelSlide,
         (unsigned long long)info.capabilities,
         (unsigned long long)gSelfProc, haveLayout ? 1 : 0,
         haveLayout ? (unsigned long long)layout.allproc : 0ULL,
@@ -250,6 +271,7 @@ NSString *XFKernelBeginChown(void) {
     gSessionReady = NO;
     gSelfProc = 0;
     gSessionNote = nil;
+    gWalkNote = nil;
 
     if (!krw_is_ready()) {
         gSessionNote = @"no live KRW session";
@@ -277,7 +299,10 @@ NSString *XFKernelBeginChown(void) {
 
     gSelfProc = FindSelfProc();
     if (!gSelfProc) {
-        gSessionNote = @"could not locate our own proc by pid";
+        gSessionNote = [NSString stringWithFormat:
+            @"could not locate our own proc by pid %d%@",
+            getpid(), gWalkNote ? [@" (" stringByAppendingString:
+                [gWalkNote stringByAppendingString:@")"]] : @""];
         return gSessionNote;
     }
 

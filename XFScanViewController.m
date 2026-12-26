@@ -56,6 +56,8 @@ static NSURL *StateURL(NSString *name) {
 @property (nonatomic, assign) BOOL tokensReady;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) NSInteger visiblePane;
+- (void)reuseLiveSession;
+- (void)consumeTokens:(NSDictionary<NSString *, NSString *> *)tokens;
 @end
 
 @implementation XFScanViewController
@@ -199,8 +201,15 @@ static NSURL *StateURL(NSString *name) {
 #pragma mark - Terminus
 
 - (IBAction)acquireAccess:(id)sender {
-    if ([XFScanner hasBundleAccess] && krw_is_ready()) {
-        [self appendLog:@"already reachable with a live session; nothing to acquire"];
+    // krw_init owns the ANE transport, so a second call while the session is
+    // already up is not free and not idempotent. Everything this button does -
+    // issuing tokens, arming the chown pass - works fine on the live session.
+    if (krw_is_ready()) {
+        [self appendLog:@"session already live; re-issuing tokens and re-arming "
+                          @"the chown pass on it instead of initializing again"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [self reuseLiveSession];
+        });
         return;
     }
     if (self.busy) return;
@@ -252,35 +261,56 @@ static NSURL *StateURL(NSString *name) {
             return;
         }
 
-        NSString *boot = BootIdentity();
-        if (boot.length) {
-            [@{ @"boot" : boot, @"tokens" : tokens }
-                writeToURL:StateURL(@".xattrfix_tokens.tmp") atomically:YES];
-            [NSFileManager.defaultManager moveItemAtURL:StateURL(@".xattrfix_tokens.tmp")
-                                                  toURL:StateURL(@".xattrfix_tokens")
-                                                  error:nil];
-        }
+        [self consumeTokens:tokens];
+    });
+}
 
-        BOOL consumed = NO;
-        for (NSString *path in tokens) {
-            int64_t handle = sandbox_extension_consume(tokens[path].UTF8String);
-            [self appendLog:[NSString stringWithFormat:@"consume %@ -> %lld", path, handle]];
-            consumed = consumed || handle >= 0;
-        }
-        self.tokensReady = consumed && [XFScanner hasBundleAccess];
-        [self appendLog:self.tokensReady
-            ? @"sandbox tokens in effect (session kept open for chown)"
-            : @"tokens issued but the bundle root is still closed"];
+/// Issuing and consuming tokens is safe to repeat on a live session, so this is
+/// shared by the cold path (after krw_init) and the warm path (session already
+/// up, which is what a second tap of Acquire Access hits).
+- (void)reuseLiveSession {
+    NSString *failure = nil;
+    krw_log_block_t logger = ^(NSString *line) { [self appendLog:line]; };
+    NSDictionary<NSString *, NSString *> *tokens =
+        krw_sandbox_issue_tokens(@[ @"/", @"/private/var" ], logger, &failure);
+    if (!tokens.count) {
+        [self appendLog:[NSString stringWithFormat:@"no tokens: %@",
+                         failure ?: @"unknown"]];
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+        return;
+    }
+    [self consumeTokens:tokens];
+}
 
-        [self appendLog:XFKernelDescribeSession()];
-        NSString *armed = XFKernelBeginChown();
-        [self appendLog:armed ? [@"chown pass NOT armed: " stringByAppendingString:armed]
-                             : @"chown pass armed"];
+- (void)consumeTokens:(NSDictionary<NSString *, NSString *> *)tokens {
+    NSString *boot = BootIdentity();
+    if (boot.length) {
+        [@{ @"boot" : boot, @"tokens" : tokens }
+            writeToURL:StateURL(@".xattrfix_tokens.tmp") atomically:YES];
+        [NSFileManager.defaultManager moveItemAtURL:StateURL(@".xattrfix_tokens.tmp")
+                                              toURL:StateURL(@".xattrfix_tokens")
+                                              error:nil];
+    }
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.busy = NO;
-            if (self.tokensReady) [self rescan];
-        });
+    BOOL consumed = NO;
+    for (NSString *path in tokens) {
+        int64_t handle = sandbox_extension_consume(tokens[path].UTF8String);
+        [self appendLog:[NSString stringWithFormat:@"consume %@ -> %lld", path, handle]];
+        consumed = consumed || handle >= 0;
+    }
+    self.tokensReady = consumed && [XFScanner hasBundleAccess];
+    [self appendLog:self.tokensReady
+        ? @"sandbox tokens in effect (session kept open for chown)"
+        : @"tokens issued but the bundle root is still closed"];
+
+    [self appendLog:XFKernelDescribeSession()];
+    NSString *armed = XFKernelBeginChown();
+    [self appendLog:armed ? [@"chown pass NOT armed: " stringByAppendingString:armed]
+                         : @"chown pass armed"];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.busy = NO;
+        if (self.tokensReady) [self rescan];
     });
 }
 
