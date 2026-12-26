@@ -202,15 +202,27 @@ static uint64_t VnodeForPath(const char *path) {
         char saved[PATH_MAX];
         BOOL haveSaved = getcwd(saved, sizeof saved) != NULL;
         if (chdir(path) != 0) return 0;
+        uint64_t filedesc = 0;
+        BOOL ok = KRead64(proc + kOffProcPFd, &filedesc);
         uint64_t vnode = 0;
-        KRead64(proc + kOffProcPFd + kOffFiledescFdCdir, &vnode);
+        ok = ok && KRead64(PACStrip(filedesc) + kOffFiledescFdCdir, &vnode);
         vnode = PACStrip(vnode);
         if (haveSaved) chdir(saved);
-        return IsKernelPointer(vnode) ? vnode : 0;
+        return ok && IsKernelPointer(vnode) ? vnode : 0;
     }
 
+    // Two dereferences, not one: proc + kOffProcPFd is the filedesc, and the
+    // fd table pointer lives inside it. Adding both offsets to proc reads
+    // proc + 0xf8, which is not the table - that misread is what made the
+    // next hop a garbage pointer and took the kernel down at the following
+    // read.
+    uint64_t filedesc = 0;
+    if (!KRead64(proc + kOffProcPFd, &filedesc)) { close(fd); return 0; }
+    filedesc = PACStrip(filedesc);
+    if (!IsKernelPointer(filedesc)) { close(fd); return 0; }
+
     uint64_t table = 0;
-    if (!KRead64(proc + kOffProcPFd + kOffFiledescFdOfiles, &table)) {
+    if (!KRead64(filedesc + kOffFiledescFdOfiles, &table)) {
         close(fd);
         return 0;
     }
