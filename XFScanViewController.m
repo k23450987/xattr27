@@ -272,8 +272,11 @@ static NSURL *StateURL(NSString *name) {
     // already up is not free and not idempotent. Everything this button does -
     // issuing tokens, arming the chown pass - works fine on the live session.
     if (krw_is_ready()) {
+        if (self.busy) return;   // this path used to leave busy unset
         [self appendLog:@"session already live; re-issuing tokens and re-arming "
                           @"the chown pass on it instead of initializing again"];
+        self.busy = YES;
+        [self switchToLogPane];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             [self reuseLiveSession];
         });
@@ -529,20 +532,30 @@ static NSURL *StateURL(NSString *name) {
 
 - (IBAction)dumpProcLayout:(id)sender {
     if (!krw_is_ready()) {
-        [self appendLog:@"dump needs a live session: tap Acquire Access first. "
-                          @"It dereferences nothing, so it cannot follow a bad "
-                          @"pointer."];
+        [self appendLog:@"dump needs a live session: tap Acquire Access first."];
+        [self switchToLogPane];
+        return;
+    }
+    // Not gSelfProc: that is only set once the chown pass arms, so a dump used
+    // to silently answer "no self proc" whenever arming had failed - which
+    // looks exactly like the button doing nothing.
+    if (!self.terminusSelfProc) {
+        [self appendLog:@"dump needs our proc address, and Acquire Access did not "
+                          @"report one this run. Re-run Acquire Access."];
+        [self switchToLogPane];
         return;
     }
     if (self.busy) return;
     self.busy = YES;
     [self switchToLogPane];
-    XFLogMarker(@"dump: proc window around p_fd (no dereferences)");
+    XFLogMarker(@"dump: proc 0x%llx window +0x0..0x200 (no dereferences)",
+                (unsigned long long)self.terminusSelfProc);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         // Wide enough to cover both candidate layouts for fd_ofiles, from
         // before the filedesc to well past it.
-        NSString *report = XFKernelDumpProcWindow(0x00, 0x200);
+        NSString *report = XFKernelDumpProcWindow(self.terminusSelfProc,
+                                                  0x00, 0x200);
         for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
             if (line.length) [self appendLog:line];
         }

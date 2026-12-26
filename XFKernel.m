@@ -392,20 +392,21 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
     return nil;
 }
 
-NSString *XFKernelDumpProcWindow(uint64_t offset, uint64_t length) {
+NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
+                                 uint64_t length) {
     NSMutableString *report = [NSMutableString string];
     if (!krw_is_ready()) {
         [report appendString:@"not run: no live KRW session"];
         return report;
     }
-    if (!gSelfProc) {
-        [report appendString:@"not run: no self proc"];
+    if (!proc) {
+        [report appendString:@"not run: no proc address was supplied"];
         return report;
     }
     const uint64_t window = length ? length : 0x100;
     [report appendFormat:@"proc=0x%llx window=+0x%llx..+0x%llx (nothing is "
                            @"dereferenced)\n",
-        (unsigned long long)gSelfProc, (unsigned long long)offset,
+        (unsigned long long)proc, (unsigned long long)offset,
         (unsigned long long)(offset + window)];
 
     // Read the whole window in one call so the report cannot be half a dump if
@@ -413,7 +414,7 @@ NSString *XFKernelDumpProcWindow(uint64_t offset, uint64_t length) {
     // buffer, so no read can be sized past it.
     if (window > 0x200) return @"requested window is too large (max 0x200)";
     uint8_t bytes[0x200];
-    if (krw_kreadbuf(gSelfProc + offset, bytes, (size_t)window) != KRWStatusOK) {
+    if (krw_kreadbuf(proc + offset, bytes, (size_t)window) != KRWStatusOK) {
         [report appendFormat:@"read failed: %@ — the transport is not reliable "
             @"here, so no conclusion can be drawn", krw_last_error()];
         return report;
