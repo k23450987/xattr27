@@ -3,6 +3,7 @@
 //  xattrfix27
 //
 
+#import "XFKernel.h"
 #import "XFScanner.h"
 
 #import <errno.h>
@@ -134,7 +135,20 @@ static NSString *DescribeErrno(NSInteger code) {
                        detail:(NSString *_Nullable *_Nullable)detail {
     const char *path = record.bundlePath.fileSystemRepresentation;
     const char *name = XFFreeProfileAttribute.UTF8String;
+    NSMutableString *text = [NSMutableString string];
 
+    // Step 3 of lara's order: the bundle is rewritten to 501:501 first, so the
+    // process owns it before the attribute is touched. Doing this after a
+    // failed removexattr would mean the ownership was never the obstacle.
+    NSString *chownDetail = nil;
+    int chownResult = XFKernelOwnPath(path, 501, 501, &chownDetail);
+    if (chownResult == 0) {
+        [text appendFormat:@"chown 501:501 ok (%@)", chownDetail];
+    } else {
+        [text appendFormat:@"chown skipped/failed: %@", chownDetail ?: @"?"];
+    }
+
+    // Step 4: remove, then confirm the attribute is really gone.
     errno = 0;
     int result = removexattr(path, name, 0);
     int code = (result == 0) ? 0 : errno;
@@ -143,29 +157,23 @@ static NSString *DescribeErrno(NSInteger code) {
     NSInteger readBackCode = 0;
     XFBypassState after = ProbeAttribute(record.bundlePath, &length, &readBackCode);
 
-    if (detail) {
-        NSMutableString *text = [NSMutableString string];
-        if (result == 0) {
-            [text appendString:@"removexattr returned 0"];
-        } else if (code == ENOATTR) {
-            [text appendString:@"removexattr: attribute was already absent"];
-        } else {
-            [text appendFormat:@"removexattr failed: %@", DescribeErrno(code)];
-            if (code == EPERM) {
-                [text appendString:@" — EPERM here is either ownership or the "
-                    @"protected com.apple.* namespace; run Probe to tell which. "
-                    @"This build performs no kernel writes, so it cannot lift "
-                    @"either one by itself."];
-            }
+    [text appendString:@" | "];
+    if (result == 0) {
+        [text appendString:@"removexattr -> 0"];
+    } else if (code == ENOATTR) {
+        [text appendString:@"removexattr -> ENOATTR (already absent)"];
+    } else {
+        [text appendFormat:@"removexattr -> %@", DescribeErrno(code)];
+        if (code == EPERM) {
+            [text appendString:@" (protected com.apple.* namespace, or not owner)"];
         }
-        [text appendFormat:@"; read back: %@",
-            after == XFBypassStateBypassed ? @"absent (bypassed)"
-          : after == XFBypassStateStillCounted ? @"still present"
-          : ([NSString stringWithFormat:@"unreadable %@",
-              DescribeErrno(readBackCode)])];
-        *detail = text;
     }
+    [text appendFormat:@"; getxattr: %@",
+        after == XFBypassStateBypassed ? @"ENOATTR, confirmed removed"
+      : after == XFBypassStateStillCounted ? @"still present"
+      : [@"failed " stringByAppendingString:DescribeErrno(readBackCode)]];
 
+    if (detail) *detail = text;
     return after;
 }
 

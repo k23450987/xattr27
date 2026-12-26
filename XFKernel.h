@@ -31,13 +31,10 @@ NSString *_Nullable XFKernelDescribeSession(void);
 NSString *_Nullable XFKernelBeginChown(void);
 
 /// Rewrites uid/gid on one path. Returns 0 and fills `detail` with the
-/// before/after values, or -1 with the reason.
+/// before/after values, or -1 with the reason. lara calls this for the .app
+/// directory alone, never recursively: the bundle's files stay as installed.
 int XFKernelOwnPath(const char *path, uid_t uid, gid_t gid,
                     NSString *_Nullable *_Nullable detail);
 
-/// Same, recursively over a .app bundle. Skips _CodeSignature and SC_Info,
-/// which iOS validates by ownership.
-long XFKernelOwnTree(const char *root, uid_t uid, gid_t gid,
-                     NSString *_Nullable *_Nullable detail);
 
 NS_ASSUME_NONNULL_END
