@@ -9,6 +9,7 @@
 
 #import "XFScanViewController.h"
 
+#import "XFKernel.h"
 #import "XFScanner.h"
 #import "terminus/krw/krw.h"
 #import "terminus/krw/sandbox_token.h"
@@ -255,10 +256,33 @@ static NSURL *StateURL(NSString *name) {
 
 - (void)performBypassOn:(NSArray<XFAppRecord *> *)targets {
     NSUInteger succeeded = 0;
+    NSString *armed = XFKernelBeginChown();
+    [self appendLog:[XFKernelDescribeSession() stringByAppendingString:
+                     armed ? @" — chown pass NOT armed" : @" — chown pass armed"]];
+    if (armed) [self appendLog:armed];
+
     for (XFAppRecord *record in targets) {
         NSString *detail = nil;
         XFBypassState after = [XFScanner bypassRecord:record detail:&detail];
         [self appendLog:[NSString stringWithFormat:@"%@ — %@", record.displayName, detail]];
+
+        // lara's order: rewrite uid/gid on the bundle, then retry the removal.
+        // Skipped entirely when the pass could not be armed, so a carrier
+        // without a checked non-zero write never gets a chance to blank a live
+        // vnode's credentials.
+        if (after != XFBypassStateBypassed && !armed) {
+            NSString *chownDetail = nil;
+            long rewritten = XFKernelOwnTree(record.bundlePath.fileSystemRepresentation,
+                                             501, 501, &chownDetail);
+            [self appendLog:[NSString stringWithFormat:@"%@ — chown: %ld (%@)",
+                             record.displayName, rewritten, chownDetail ?: @"?"]];
+            if (rewritten > 0) {
+                NSString *retryDetail = nil;
+                after = [XFScanner bypassRecord:record detail:&retryDetail];
+                [self appendLog:[NSString stringWithFormat:@"%@ — retry: %@",
+                                 record.displayName, retryDetail]];
+            }
+        }
         if (after == XFBypassStateBypassed) succeeded++;
     }
     [self appendLog:[NSString stringWithFormat:@"done: %lu/%lu now bypassed",
