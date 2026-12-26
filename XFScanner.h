@@ -53,6 +53,19 @@ typedef NS_ENUM(NSInteger, XFBypassState) {
 + (XFBypassState)bypassRecord:(XFAppRecord *)record
                        detail:(NSString *_Nullable *_Nullable)detail;
 
+/// Everything the device can answer about the attribute without any kernel
+/// access, in the order the questions have to be answered.
+///
+/// The causal claim this project rests on is "removing this attribute makes
+/// installd stop counting the app", and that claim is not public knowledge. So
+/// before any kernel write is attempted, record the observable that the claim
+/// predicts: how many apps installd currently counts. If the count does not move
+/// after a removal that is confirmed at the filesystem level, the attribute was
+/// never the cause and the whole kernel route is wasted work.
+///
+/// Reported as a plain text block so it can be read off the log or exported.
++ (NSString *)evidenceReport;
+
 /// Distinguishes the two reasons removexattr(2) can return EPERM here:
 /// the bundle not being owned by this user, or com.apple.* living in the
 /// protected xattr namespace, which no chown can lift. Writes one throwaway

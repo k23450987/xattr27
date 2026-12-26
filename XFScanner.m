@@ -3,6 +3,7 @@
 //  xattrfix27
 //
 
+#import "XFLog.h"
 #import "XFKernel.h"
 #import "XFScanner.h"
 
@@ -229,6 +230,87 @@ static NSString *DescribeErrno(NSInteger code) {
     }
     [lines addObject:verdict];
     return [lines componentsJoinedByString:@"\n"];
+}
+
+
+#pragma mark - Evidence
+
+/// The attribute is documented nowhere, so every belief about it has to be
+/// turned into a measurement. Each line below answers one question that is
+/// either confirmed or unconfirmed, and none of them touches the kernel.
++ (NSString *)evidenceReport {
+    NSMutableString *report = [NSMutableString string];
+    NSFileManager *files = NSFileManager.defaultManager;
+
+    [report appendFormat:@"effective uid=%u gid=%u\n", getuid(), getgid()];
+
+    // 1. Does the bundle root even open for us, and as what?
+    NSString *root = @"/var/containers/Bundle/Application";
+    struct stat rootInfo;
+    BOOL rootStatted = stat(root.fileSystemRepresentation, &rootInfo) == 0;
+    BOOL listable = [self hasBundleAccess];
+    [report appendFormat:@"bundle root: stat=%s uid=%u gid=%u mode=%04o listable=%d\n",
+        rootStatted ? "ok" : "failed", rootStatted ? rootInfo.st_uid : 0,
+        rootStatted ? rootInfo.st_gid : 0,
+        rootStatted ? (unsigned)(rootInfo.st_mode & 07777) : 0, listable ? 1 : 0];
+
+    // 2. For each bundle: ownership, write access, and the attribute length.
+    //    These are the three facts that were previously being conflated.
+    NSArray<XFAppRecord *> *records = [self scan];
+    for (XFAppRecord *record in records) {
+        struct stat info;
+        BOOL known = stat(record.bundlePath.fileSystemRepresentation, &info) == 0;
+        [report appendFormat:
+            @"%@\n  uid=%u gid=%u mode=%04o dev=%ju ino=%ju\n"
+             "  process owns dir=%d  W_OK=%d  attribute length=%ld errno=%ld\n"
+             "  state=%@\n",
+            record.displayName,
+            known ? info.st_uid : 0, known ? info.st_gid : 0,
+            known ? (unsigned)(info.st_mode & 07777) : 0,
+            known ? (uintmax_t)info.st_dev : 0, known ? (uintmax_t)info.st_ino : 0,
+            known ? (info.st_uid == getuid()) : 0,
+            access(record.bundlePath.fileSystemRepresentation, W_OK) == 0 ? 1 : 0,
+            (long)record.attributeLength, (long)record.errnoValue,
+            record.state == XFBypassStateBypassed ? @"bypassed"
+                : record.state == XFBypassStateStillCounted ? @"still counted"
+                                                            : @"unknown"];
+    }
+
+    // 3. The causal link is settled by observation elsewhere - removing this
+    //    attribute does lift the limit - so it is not re-litigated here. What
+    //    these lines establish is only the part this device has to answer:
+    //    which bundles still carry it, who owns them, and whether the process
+    //    may write there. The count itself has no public API.
+    [report appendString:@"\ncausality: assumed (removal lifts the limit); this "
+                           "device only needs the bundle to become writable so the "
+                           "attribute can actually be removed\n"];
+
+    // 4. The name-versus-ownership discriminator, run on the first bundle that
+    //    still carries the attribute. This is the whole point: it decides
+    //    whether a kernel chown can matter at all, entirely in userland.
+    XFAppRecord *probeTarget = nil;
+    for (XFAppRecord *record in records) {
+        if (record.state == XFBypassStateStillCounted) {
+            probeTarget = record;
+            break;
+        }
+    }
+    if (probeTarget) {
+        [report appendFormat:@"\nwrite-model probe on %@:\n%@\n",
+            probeTarget.displayName,
+            [self probeWriteModelAtBundle:probeTarget.bundlePath]];
+    } else {
+        [report appendString:@"\nwrite-model probe: no bundle still carries the "
+                               "attribute\n"];
+    }
+
+    // 5. What the previous run's own ending looked like, since a panic is
+    //    otherwise indistinguishable from a slow run from the UI.
+    [report appendFormat:@"previous run: %@\n",
+        XFLogPreviousRunEndedCleanly() ? @"ended normally"
+                                       : @"did NOT end (killed or panic)"];
+
+    return report;
 }
 
 @end

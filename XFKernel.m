@@ -213,40 +213,28 @@ static uint64_t VnodeForPathAnnotated(const char *path, NSString **note) {
                 @"failed for %s (errno %d)", path, errno];
             return 0;
         }
-        uint64_t filedesc = 0;
-        BOOL ok = KRead64(proc + kOffProcPFd, &filedesc);
-        filedesc = PACStrip(filedesc);
-        if (ok && IsKernelPointer(filedesc)) {
-            uint64_t vnode = 0;
-            ok = KRead64(filedesc + kOffFiledescFdCdir, &vnode);
-            vnode = PACStrip(vnode);
-            if (haveSaved) chdir(saved);
-            if (ok && IsKernelPointer(vnode)) return vnode;
-        }
+        uint64_t vnode = 0;
+        BOOL ok = KRead64(proc + kOffProcPFd + kOffFiledescFdCdir, &vnode);
+        vnode = PACStrip(vnode);
         if (haveSaved) chdir(saved);
+        if (ok && IsKernelPointer(vnode)) return vnode;
         if (note) *note = @"fd_cdir hop did not yield a vnode";
         return 0;
     }
     XFLogMarker(@"walk: %s opened as fd %d", path, fd);
 
-    // proc + kOffProcPFd is the filedesc, and the fd table pointer lives inside
-    // it. Adding both offsets to proc reads an unrelated qword.
-    uint64_t filedesc = 0;
-    if (!KRead64(proc + kOffProcPFd, &filedesc)) {
-        close(fd);
-        if (note) *note = @"p_fd unreadable";
-        return 0;
-    }
-    filedesc = PACStrip(filedesc);
-    if (!IsKernelPointer(filedesc)) {
-        close(fd);
-        if (note) *note = [NSString stringWithFormat:
-            @"p_fd 0x%llx is not a kernel pointer", (unsigned long long)filedesc];
-        return 0;
-    }
-
+    // p_fd is an embedded struct, not a pointer. Apple's bsd/sys/proc_internal.h
+    // declares `struct filedesc p_fd;` inside struct proc, so p_fd + fd_ofiles is
+    // a single member of proc and the fd table pointer lives at that address.
+    // Dereferencing proc + p_fd on the way is wrong, and the build before this
+    // one did exactly that.
+    //
+    // Getting this arithmetic right is still NOT established for this build.
+    // The last run read 0x23b47e29ea0cd400 here, which normalises to a
+    // perfectly plausible kernel address and then panicked when dereferenced -
+    // the trap that makes a plausible value worthless as evidence.
     uint64_t table = 0;
-    if (!KRead64(filedesc + kOffFiledescFdOfiles, &table)) {
+    if (!KRead64(proc + kOffProcPFd + kOffFiledescFdOfiles, &table)) {
         close(fd);
         if (note) *note = @"fd_ofiles unreadable";
         return 0;

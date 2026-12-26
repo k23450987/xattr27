@@ -164,7 +164,7 @@ static NSURL *StateURL(NSString *name) {
     for (NSArray *spec in @[
              @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
              @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
-             @[ @"Inspect Chain (read-only)", NSStringFromSelector(@selector(inspectChain:)) ],
+             @[ @"Collect Evidence", NSStringFromSelector(@selector(collectEvidence:)) ],
              @[ @"Share Log File", NSStringFromSelector(@selector(shareLog:)) ],
          ]) {
         [self.buttons addArrangedSubview:[self makeButton:spec[0]
@@ -503,6 +503,22 @@ static NSURL *StateURL(NSString *name) {
     });
 }
 
+- (IBAction)collectEvidence:(id)sender {
+    if (self.busy) return;
+    self.busy = YES;
+    [self switchToLogPane];
+    XFLogMarker(@"evidence: collecting (no kernel access)");
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *report = [XFScanner evidenceReport];
+        for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
+            if (line.length) [self appendLog:line];
+        }
+        XFLogMarker(@"evidence: done");
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+    });
+}
+
 - (IBAction)inspectChain:(id)sender {
     XFAppRecord *target = nil;
     for (XFAppRecord *record in self.records) {
@@ -513,8 +529,9 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
     if (!krw_is_ready()) {
-        [self appendLog:@"inspect needs a live session: tap Acquire Access first. "
-                          @"It reads only and writes nothing."];
+        [self appendLog:@"inspect needs a live session (Acquire Access first). "
+                          @"It reads only, but an unresolved chain can still panic "
+                          @"the kernel, so treat a mismatch as 'stop', not 'retry'."];
         return;
     }
     if (self.busy) return;
