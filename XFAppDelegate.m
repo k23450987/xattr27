@@ -15,8 +15,7 @@
     application.idleTimerDisabled = YES;
 
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    XFScanViewController *root = [[XFScanViewController alloc]
-        initWithStyle:UITableViewStyleInsetGrouped];
+    XFScanViewController *root = [XFScanViewController new];
     UINavigationController *navigation = [[UINavigationController alloc]
         initWithRootViewController:root];
     self.window.rootViewController = navigation;
