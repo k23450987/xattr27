@@ -590,24 +590,39 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
     if (!krw_is_ready()) {
-        [self appendLog:@"inspect needs a live session (Acquire Access first). It "
-                          @"reads only; it now walks fd_cdir instead of the PAC-signed "
-                          @"fd_ofiles, and confirms the object by comparing the "
-                          @"fsnode ino against stat before anything is written."];
+        [self appendLog:@"inspect needs a live session (Acquire Access first)."];
+        [self switchToLogPane];
+        return;
+    }
+    if (!self.terminusSelfProc) {
+        [self appendLog:@"inspect needs our proc address; re-run Acquire Access."];
+        [self switchToLogPane];
         return;
     }
     if (self.busy) return;
     self.busy = YES;
     [self switchToLogPane];
-    XFLogMarker(@"inspect: read-only chain check on %@", target.bundlePath);
+
+    // Two stages. The vnode probe reads only proc and then the vnode's own
+    // window, so it reports which slot is fd_cdir and whether v_data is where
+    // we think. Following v_data blind, as the last build did, is what spent a
+    // reboot without saying which of the two assumptions was wrong.
+    [self appendLog:@"step 1: probe fd_cdir and the vnode window (reads only)"];
+    XFLogMarker(@"inspect: vnode probe on %@", target.bundlePath);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *report = XFKernelInspectPath(target.bundlePath.fileSystemRepresentation);
-        for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
-            if (line.length) [self appendLog:line];
-        }
-        XFLogMarker(@"inspect: done (nothing was written)");
-        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+        XFKernelProbeVnodeForPath(target.bundlePath.fileSystemRepresentation,
+                                  ^(NSString *line) {
+            [self appendLog:line];
+        });
+        XFLogMarker(@"inspect: vnode probe done (nothing written)");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Deliberately stop here. Whether to follow v_data is decided by
+            // reading the dump above, not by running further automatically.
+            [self appendLog:@"step 1 complete. Waiting for the dump to be read "
+                              @"before following v_data."];
+            self.busy = NO;
+        });
     });
 }
 

@@ -264,6 +264,102 @@ static uint64_t VnodeForPathAnnotated(const char *path, NSString **note) {
     return vnode;
 }
 
+/// Dumps the filedesc slots and then the vnode that fd_cdir points at, without
+/// dereferencing anything the caller did not ask for.
+///
+/// The chain died at vnode+0xe0 last run: fd_cdir read back a value that
+/// normalises to a kernel address, and the read one hop further never returned.
+/// That means either the value is not a vnode at all, or v_data is not 0xe0 -
+/// and those two have opposite fixes, so guessing costs another reboot each.
+/// Printing the vnode's own window distinguishes them: a real struct vnode
+/// starts with a lock and a small usecount, and its v_data pointer is visible
+/// as the only kernel pointer among the early qwords.
+NSString *XFKernelProbeVnodeForPath(const char *path, void (^emit)(NSString *)) {
+    NSMutableString *report = [NSMutableString string];
+    void (^line)(NSString *) = ^(NSString *text) {
+        [report appendString:text];
+        [report appendString:@"\n"];
+        if (emit) emit(text);
+    };
+
+    if (!krw_is_ready() || !gSelfProc) {
+        line(@"not run: needs a live session and a proc address");
+        return report;
+    }
+
+    int bundleFD = open(path, O_RDONLY);
+    if (bundleFD < 0) {
+        line([NSString stringWithFormat:@"open failed (errno %d)", errno]);
+        return report;
+    }
+    int savedFD = open(".", O_RDONLY);
+    if (savedFD < 0 || fchdir(bundleFD) != 0) {
+        line([NSString stringWithFormat:@"could not enter %s (errno %d)",
+              path, errno]);
+        if (savedFD >= 0) close(savedFD);
+        close(bundleFD);
+        return report;
+    }
+
+    // The filedesc slots first: these come out of proc, which is known good, so
+    // this part cannot fault. Seeing fd_cdir and fd_rdir together makes it
+    // obvious which is which, since fd_rdir does not change when the cwd does.
+    uint64_t slots[6] = {0};
+    const uint32_t slotOffsets[6] = {0x28, 0x30, 0x38, 0x40, 0x48, 0x50};
+    const char *slotNames[6] = {"fd_ofiles", "fd_ofileflags", "fd_knlist",
+                                "fd_wqkqueue", "fd_cdir", "fd_rdir"};
+    for (int i = 0; i < 6; i++) {
+        if (krw_kreadbuf(gSelfProc + kOffProcPFd + slotOffsets[i],
+                         &slots[i], sizeof slots[i]) != KRWStatusOK) {
+            line([NSString stringWithFormat:@"  %@ unreadable", @(slotNames[i])]);
+            slots[i] = 0;
+            continue;
+        }
+        uint64_t norm = slots[i] | 0x0f00000000000000ULL;
+        const BOOL pointer = norm >= 0xfffffe0000000000ULL &&
+                             norm < 0xfffffffffffff000ULL;
+        line([NSString stringWithFormat:@"  filedesc+0x%02x %-14s 0x%016llx %@",
+              slotOffsets[i], slotNames[i], (unsigned long long)slots[i],
+              pointer ? @"<kernel pointer>" : @"<not a pointer>"]);
+    }
+
+    uint64_t vnode = PACStrip(slots[4]);
+    uint64_t rootdir = PACStrip(slots[5]);
+    line([NSString stringWithFormat:@"cwd fd_cdir=0x%llx fd_rdir=0x%llx — they "
+              @"must differ, because we just fchdir'd into the bundle",
+          (unsigned long long)vnode, (unsigned long long)rootdir]);
+
+    if (savedFD >= 0) fchdir(savedFD);
+    close(savedFD);
+    close(bundleFD);
+
+    if (!IsKernelPointer(vnode)) {
+        line(@"fd_cdir is not a kernel pointer; the vnode window is not read");
+        return report;
+    }
+
+    // Now the vnode itself, streamed. If this faults on the very first qword,
+    // fd_cdir is not a vnode address and the dump above already showed why.
+    line([NSString stringWithFormat:@"vnode 0x%llx window +0x00..+0x100:",
+          (unsigned long long)vnode]);
+    for (uint64_t at = 0; at < 0x100; at += 8) {
+        uint64_t value = 0;
+        if (krw_kreadbuf(vnode + at, &value, sizeof value) != KRWStatusOK) {
+            line([NSString stringWithFormat:@"  +0x%03llx  read failed: %@",
+                  (unsigned long long)at, krw_last_error()]);
+            return report;
+        }
+        uint64_t norm = value | 0x0f00000000000000ULL;
+        const BOOL pointer = norm >= 0xfffffe0000000000ULL &&
+                             norm < 0xfffffffffffff000ULL;
+        line([NSString stringWithFormat:@"  +0x%03llx  %016llx %@",
+              (unsigned long long)at, (unsigned long long)value,
+              pointer ? @"<kernel pointer>" : (value < 0x100000 ? @"<small int>" : @"")]);
+    }
+    line(@"done");
+    return report;
+}
+
 static uint64_t FsNodeForPathAnnotated(const char *path, NSString **note) {
     uint64_t vnode = VnodeForPathAnnotated(path, note);
     if (!vnode) return 0;
