@@ -104,6 +104,27 @@ static NSURL *StateURL(NSString *name) {
             return;
         }
 
+        KRWInfo info = krw_info();
+        unsigned long long caps = (unsigned long long)info.capabilities;
+        logger([NSString stringWithFormat:
+            @"KRW caps=0x%llx slide=0x%llx write_exact=%d mapped_write=%d "
+            @"zero=%d max=%d",
+            caps, (unsigned long long)info.kernelSlide,
+            (caps & KRWCapabilityExactRelayRestore) ? 1 : 0,
+            (caps & KRWCapabilityArbitraryMappedWrite) ? 1 : 0,
+            (caps & KRWCapabilityTransientZeroWrite) ? 1 : 0,
+            (caps & KRWCapabilityNoTargetZero) ? 1 : 0]);
+
+        KRWProcessLayout layout;
+        if (krw_process_layout(&layout)) {
+            logger([NSString stringWithFormat:
+                @"KRW layout allproc=0x%llx pid@0x%x proc_ro@0x%x cred@0x%x "
+                @"label@0x%x sandbox@0x%x",
+                (unsigned long long)layout.allproc, layout.procPidOffset,
+                layout.procROOffset, layout.procROCredOffset,
+                layout.credLabelOffset, layout.labelSandboxOffset]);
+        }
+
         NSString *failure = nil;
         NSDictionary<NSString *, NSString *> *tokens =
             krw_sandbox_issue_tokens(@[ @"/", @"/private/var" ], logger, &failure);
@@ -216,6 +237,22 @@ static NSURL *StateURL(NSString *name) {
     [self presentViewController:confirm animated:YES completion:nil];
 }
 
+- (IBAction)probeWriteModel:(id)sender {
+    XFAppRecord *target = nil;
+    for (XFAppRecord *record in self.records) {
+        if (record.state != XFBypassStateBypassed) { target = record; break; }
+    }
+    if (!target) {
+        [self appendLog:@"probe needs at least one non-bypassed app"];
+        return;
+    }
+    [self appendLog:[NSString stringWithFormat:@"probing %@ …", target.bundlePath]];
+    NSString *report = [XFScanner probeWriteModelAtBundle:target.bundlePath];
+    for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
+        [self appendLog:line];
+    }
+}
+
 - (void)performBypassOn:(NSArray<XFAppRecord *> *)targets {
     NSUInteger succeeded = 0;
     for (XFAppRecord *record in targets) {
@@ -311,7 +348,7 @@ titleForHeaderInSection:(NSInteger)section {
 viewForFooterInSection:(NSInteger)section {
     if (section != 1) return nil;
     UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0,
-        tableView.bounds.size.width, 132)];
+        tableView.bounds.size.width, 176)];
     UIStackView *stack = [[UIStackView alloc] initWithFrame:
         UIEdgeInsetsInsetRect(container.bounds, UIEdgeInsetsMake(8, 16, 8, 16))];
     stack.axis = UILayoutConstraintAxisVertical;
@@ -320,7 +357,7 @@ viewForFooterInSection:(NSInteger)section {
 
     NSArray *buttons = @[
         [self makeButton:@"Acquire Access" action:@selector(acquireAccess:)],
-        [self makeButton:@"Reuse Cached Tokens" action:@selector(reuseCachedTokens:)],
+        [self makeButton:@"Probe Write Model" action:@selector(probeWriteModel:)],
         [self makeButton:@"Remove Attribute" action:@selector(applyToCountedApps:)],
     ];
     for (UIButton *button in buttons) [stack addArrangedSubview:button];
@@ -339,7 +376,7 @@ viewForFooterInSection:(NSInteger)section {
 
 - (CGFloat)tableView:(UITableView *)tableView
 heightForFooterInSection:(NSInteger)section {
-    return section == 1 ? 132.0 : 0.0;
+    return section == 1 ? 176.0 : 0.0;
 }
 
 @end

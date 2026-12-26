@@ -53,6 +53,13 @@ typedef NS_ENUM(NSInteger, XFBypassState) {
 + (XFBypassState)bypassRecord:(XFAppRecord *)record
                        detail:(NSString *_Nullable *_Nullable)detail;
 
+/// Distinguishes the two reasons removexattr(2) can return EPERM here:
+/// the bundle not being owned by this user, or com.apple.* living in the
+/// protected xattr namespace, which no chown can lift. Writes one throwaway
+/// xattr of its own on the bundle and removes it again; the com.apple.*
+/// outcome alone decides nothing, the pair does.
++ (NSString *)probeWriteModelAtBundle:(NSString *)bundlePath;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -151,10 +151,11 @@ static NSString *DescribeErrno(NSInteger code) {
             [text appendString:@"removexattr: attribute was already absent"];
         } else {
             [text appendFormat:@"removexattr failed: %@", DescribeErrno(code)];
-            if (code == EPERM || code == EACCES) {
-                [text appendString:@" — the bundle is not owned by mobile, so a "
-                    @"chown through the kernel would be required. This build "
-                    @"does not perform kernel writes."];
+            if (code == EPERM) {
+                [text appendString:@" — EPERM here is either ownership or the "
+                    @"protected com.apple.* namespace; run Probe to tell which. "
+                    @"This build performs no kernel writes, so it cannot lift "
+                    @"either one by itself."];
             }
         }
         [text appendFormat:@"; read back: %@",
@@ -166,6 +167,60 @@ static NSString *DescribeErrno(NSInteger code) {
     }
 
     return after;
+}
+
++ (NSString *)probeWriteModelAtBundle:(NSString *)bundlePath {
+    const char *path = bundlePath.fileSystemRepresentation;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+
+    // A name in our own namespace: fails only when the directory itself is not
+    // writable, which is the ownership case.
+    const char *own = "com.k23450987.xattrprobe";
+    errno = 0;
+    int setOwn = setxattr(path, own, "1", 1, 0, 0);
+    int setOwnErrno = (setOwn == 0) ? 0 : errno;
+    errno = 0;
+    int delOwn = (setOwn == 0) ? removexattr(path, own, 0) : -1;
+    int delOwnErrno = (setOwn == 0 && delOwn != 0) ? errno : 0;
+
+    [lines addObject:[NSString stringWithFormat:
+        @"setxattr(user-ish name): %@", setOwn == 0 ? @"ok"
+            : DescribeErrno(setOwnErrno)]];
+    if (setOwn == 0) {
+        [lines addObject:[NSString stringWithFormat:
+            @"removexattr(user-ish name): %@", delOwn == 0 ? @"ok"
+                : DescribeErrno(delOwnErrno)]];
+    }
+
+    // The attribute that matters, through setxattr: same protected-name gate
+    // as removexattr, but with a distinguishable error when the check is what
+    // stops us rather than ownership.
+    errno = 0;
+    int setApple = setxattr(path, XFFreeProfileAttribute.UTF8String, "1", 1,
+                            XATTR_REPLACE, 0);
+    int setAppleErrno = (setApple == 0) ? 0 : errno;
+    [lines addObject:[NSString stringWithFormat:
+        @"setxattr(%@): %@", XFFreeProfileAttribute,
+        setApple == 0 ? @"ok (unexpected)" : DescribeErrno(setAppleErrno)]];
+
+    NSString *verdict;
+    if (setOwn == 0 && delOwn == 0 && setApple != 0 && setAppleErrno == EPERM) {
+        verdict = @"VERDICT: ownership is fine; EPERM comes from the protected "
+                   "com.apple.* namespace. chown would not help. Lifting it "
+                   "needs a privileged credential or an in-kernel xattr edit.";
+    } else if (setOwn != 0 && (setOwnErrno == EPERM || setOwnErrno == EACCES)) {
+        verdict = @"VERDICT: the bundle directory is not writable by this "
+                   "process. A chown through the kernel would change the "
+                   "outcome for our own namespace, but the com.apple.* gate "
+                   "still applies.";
+    } else if (setOwn == 0 && delOwn == 0 && setApple == 0) {
+        verdict = @"VERDICT: the attribute is writable from userland; the "
+                   "earlier EPERM was not a permission limit.";
+    } else {
+        verdict = @"VERDICT: inconclusive; see the individual results above.";
+    }
+    [lines addObject:verdict];
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 @end
