@@ -165,39 +165,6 @@ static BOOL KWrite32(uint64_t address, uint32_t value) {
     return readback == value;
 }
 
-/// Finds our own proc by walking allproc and comparing the pid field, using
-/// the layout the patchfinder derived for this exact build.
-static uint64_t FindSelfProc(void) {
-    KRWProcessLayout layout;
-    if (!krw_process_layout(&layout) || !layout.allproc) return 0;
-
-    KRWInfo info = krw_info();
-    uint64_t listHead = layout.allproc + info.kernelSlide;
-    int32_t pid = getpid();
-
-    uint64_t proc = 0;
-    if (!KRead64(listHead, &proc)) return 0;
-    proc = PACStrip(proc);
-    if (!IsKernelPointer(proc)) return 0;
-
-    for (int i = 0; i < 4096; i++) {
-        uint32_t found = 0;
-        if (KRead32(proc + layout.procPidOffset, &found) &&
-            (int32_t)found == pid) {
-            gWalkNote = [NSString stringWithFormat:
-                @"proc 0x%llx pid %d (entry %d of allproc)",
-                (unsigned long long)proc, pid, i];
-            return proc;
-        }
-        uint64_t next = 0;
-        if (!KRead64(proc, &next)) return 0;   // p_list.le_next at +0
-        next = PACStrip(next);
-        if (!IsKernelPointer(next)) return 0;
-        proc = next;
-    }
-    return 0;
-}
-
 /// Mirrors lara's getvnodefor(): fd -> fileproc -> fp_glob -> fg_data.
 static uint64_t VnodeForPath(const char *path) {
     uint64_t proc = gSelfProc;
@@ -267,7 +234,7 @@ NSString *XFKernelDescribeSession(void) {
         haveLayout ? layout.procPidOffset : 0];
 }
 
-NSString *XFKernelBeginChown(void) {
+NSString *XFKernelBeginChown(uint64_t selfProc) {
     gSessionReady = NO;
     gSelfProc = 0;
     gSessionNote = nil;
@@ -297,14 +264,29 @@ NSString *XFKernelBeginChown(void) {
         return gSessionNote;
     }
 
-    gSelfProc = FindSelfProc();
-    if (!gSelfProc) {
-        gSessionNote = [NSString stringWithFormat:
-            @"could not locate our own proc by pid %d%@",
-            getpid(), gWalkNote ? [@" (" stringByAppendingString:
-                [gWalkNote stringByAppendingString:@")"]] : @""];
+    // The proc comes from the line Terminus prints while it walks allproc for
+    // the sandbox patch. Re-walking allproc here is what panicked this device:
+    // that walk is roughly a hundred socket reads, and each one drives the ANE
+    // queue. Starting from Terminus' own answer makes the whole chown pass a
+    // single verification read plus the fd chain below.
+    if (!selfProc || !IsKernelPointer(selfProc)) {
+        gSessionNote = @"Terminus did not report our own proc this run";
         return gSessionNote;
     }
+
+    // One read to prove the address really is our proc before anything is
+    // written through it.
+    uint32_t pidAtProc = 0;
+    if (!KRead32(selfProc + layout.procPidOffset, &pidAtProc) ||
+        (int32_t)pidAtProc != getpid()) {
+        gSessionNote = [NSString stringWithFormat:
+            @"proc 0x%llx does not carry our pid %d (read %d)",
+            (unsigned long long)selfProc, getpid(), (int32_t)pidAtProc];
+        return gSessionNote;
+    }
+    gSelfProc = selfProc;
+    gWalkNote = [NSString stringWithFormat:@"proc 0x%llx pid %d (from Terminus)",
+                 (unsigned long long)selfProc, getpid()];
 
     gSessionReady = YES;
     return nil;

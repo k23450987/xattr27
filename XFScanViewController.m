@@ -56,6 +56,9 @@ static NSURL *StateURL(NSString *name) {
 @property (nonatomic, assign) BOOL tokensReady;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) NSInteger visiblePane;
+/// Our own proc, as reported by Terminus while it walks allproc for the sandbox
+/// patch. Reusing it keeps the chown pass to a handful of kernel reads.
+@property (nonatomic, assign) uint64_t terminusSelfProc;
 - (void)reuseLiveSession;
 - (void)consumeTokens:(NSDictionary<NSString *, NSString *> *)tokens;
 @end
@@ -218,7 +221,10 @@ static NSURL *StateURL(NSString *name) {
     [self switchToLogPane];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        krw_log_block_t logger = ^(NSString *line) { [self appendLog:line]; };
+        krw_log_block_t logger = ^(NSString *line) {
+            [self noteProclineIn:line];
+            [self appendLog:line];
+        };
 
         int status = krw_init(logger);
         if (status == KRWStatusSlideStaged) status = krw_init(logger);
@@ -270,7 +276,10 @@ static NSURL *StateURL(NSString *name) {
 /// up, which is what a second tap of Acquire Access hits).
 - (void)reuseLiveSession {
     NSString *failure = nil;
-    krw_log_block_t logger = ^(NSString *line) { [self appendLog:line]; };
+    krw_log_block_t logger = ^(NSString *line) {
+        [self noteProclineIn:line];
+        [self appendLog:line];
+    };
     NSDictionary<NSString *, NSString *> *tokens =
         krw_sandbox_issue_tokens(@[ @"/", @"/private/var" ], logger, &failure);
     if (!tokens.count) {
@@ -280,6 +289,33 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
     [self consumeTokens:tokens];
+}
+
+/// Terminus prints "[SBX] proc 0x... pid N (entry M of allproc)" once, in the
+/// middle of the walk it does for the sandbox patch. That address is the only
+/// free way to learn where our own proc lives.
+- (void)noteProclineIn:(NSString *)line {
+    NSRange marker = [line rangeOfString:@"proc 0x"];
+    if (marker.location == NSNotFound) return;
+    NSString *rest = [line substringFromIndex:NSMaxRange(marker)];
+    NSString *hex = nil;
+    for (NSUInteger length = 1; length <= 16 && length <= rest.length; length++) {
+        unichar c = [rest characterAtIndex:length - 1];
+        BOOL isHex = (c >= '0' && c <= '9') ||
+                     (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!isHex) break;
+        hex = [rest substringToIndex:length];
+    }
+    if (hex.length < 8) return;
+    NSRange pidRange = [line rangeOfString:@" pid "];
+    if (pidRange.location == NSNotFound) return;
+    NSString *tail = [line substringFromIndex:NSMaxRange(pidRange)];
+    int32_t pid = tail.intValue;
+    if (pid != getpid()) return;
+    unsigned long long value = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:hex];
+    if (![scanner scanHexLongLong:&value] || !value) return;
+    self.terminusSelfProc = (uint64_t)value;
 }
 
 - (void)consumeTokens:(NSDictionary<NSString *, NSString *> *)tokens {
@@ -304,9 +340,17 @@ static NSURL *StateURL(NSString *name) {
         : @"tokens issued but the bundle root is still closed"];
 
     [self appendLog:XFKernelDescribeSession()];
-    NSString *armed = XFKernelBeginChown();
+    if (!self.terminusSelfProc) {
+        [self appendLog:@"chown pass NOT armed: Terminus did not print our proc "
+                          @"address, so there is no safe starting point"];
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+        return;
+    }
+    NSString *armed = XFKernelBeginChown(self.terminusSelfProc);
     [self appendLog:armed ? [@"chown pass NOT armed: " stringByAppendingString:armed]
-                         : @"chown pass armed"];
+                         : [NSString stringWithFormat:
+                             @"chown pass armed on proc 0x%llx",
+                             (unsigned long long)self.terminusSelfProc]];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         self.busy = NO;
@@ -384,7 +428,9 @@ static NSURL *StateURL(NSString *name) {
 }
 
 - (void)performBypassOn:(NSArray<XFAppRecord *> *)targets {
-    NSString *armed = XFKernelBeginChown();
+    NSString *armed = self.terminusSelfProc
+        ? XFKernelBeginChown(self.terminusSelfProc)
+        : @"Terminus never reported our proc address this run";
     [self appendLog:[XFKernelDescribeSession() stringByAppendingString:
                      armed ? @" — chown pass NOT armed" : @" — chown pass armed"]];
     if (armed) {

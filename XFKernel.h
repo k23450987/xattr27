@@ -25,10 +25,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// patchfinder's process layout. Empty when no session has been started.
 NSString *_Nullable XFKernelDescribeSession(void);
 
-/// Prepares a chown pass on the session that is already open. Returns nil on
-/// success, or the reason it cannot run: no session, a layout that does not
+/// Prepares a chown pass on the session that is already open, starting from the
+/// address of our own proc. Callers must pass the proc Terminus reports while
+/// it walks allproc for the sandbox patch; walking allproc again here costs
+/// about a hundred kernel reads and has panicked a device at roughly that
+/// count. Returns nil on success, or the reason it cannot run: no session, no
+/// proc address, a proc that does not carry our pid, a layout that does not
 /// resolve, or a carrier without a checked non-zero write.
-NSString *_Nullable XFKernelBeginChown(void);
+NSString *_Nullable XFKernelBeginChown(uint64_t selfProc);
 
 /// Rewrites uid/gid on one path. Returns 0 and fills `detail` with the
 /// before/after values, or -1 with the reason. lara calls this for the .app
