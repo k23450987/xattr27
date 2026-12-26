@@ -46,8 +46,11 @@ NSString *_Nullable XFKernelBeginChown(uint64_t selfProc);
 /// CONFIG_PROC_RESOURCE_LIMITS inserted its six counters, which moves it from
 /// 0x28 to 0x40. Dumping the window shows both the integers and the pointers,
 /// so the offset can be read off rather than guessed.
+/// `emit` is called for every line as it is produced, not at the end: a single
+/// large read through this transport takes minutes, so a dump that returned its
+/// report only when finished looked exactly like a dead button.
 NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
-                                 uint64_t length);
+                                 uint64_t length, void (^_Nullable emit)(NSString *));
 
 /// Read-only walk of proc -> p_fd -> fd_ofiles -> fileproc -> fp_glob ->
 /// fg_data -> vnode -> v_data, reporting every hop and the uid/gid the kernel

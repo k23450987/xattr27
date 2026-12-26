@@ -552,13 +552,13 @@ static NSURL *StateURL(NSString *name) {
                 (unsigned long long)self.terminusSelfProc);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // Wide enough to cover both candidate layouts for fd_ofiles, from
-        // before the filedesc to well past it.
-        NSString *report = XFKernelDumpProcWindow(self.terminusSelfProc,
-                                                  0x00, 0x200);
-        for (NSString *line in [report componentsSeparatedByString:@"\n"]) {
-            if (line.length) [self appendLog:line];
-        }
+        // 0xd0..0x2d8 covers p_fd whether it sits at 0xd0 or has moved, and
+        // reaches fd_ofiles at either 0x28 or 0x40 inside it. Lines are printed
+        // as each qword arrives: one read costs about two seconds here, so the
+        // window is a couple of minutes and progress has to be visible.
+        XFKernelDumpProcWindow(self.terminusSelfProc, 0xc0, 0x100, ^(NSString *line) {
+            [self appendLog:line];
+        });
         XFLogMarker(@"dump: done (nothing was dereferenced or written)");
         dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
     });

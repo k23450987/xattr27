@@ -393,88 +393,56 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
 }
 
 NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
-                                 uint64_t length) {
+                                 uint64_t length, void (^emit)(NSString *)) {
     NSMutableString *report = [NSMutableString string];
+    void (^line)(NSString *) = ^(NSString *text) {
+        [report appendString:text];
+        [report appendString:@"\n"];
+        if (emit) emit(text);
+    };
+
     if (!krw_is_ready()) {
-        [report appendString:@"not run: no live KRW session"];
+        line(@"not run: no live KRW session");
         return report;
     }
     if (!proc) {
-        [report appendString:@"not run: no proc address was supplied"];
-        return report;
-    }
-    const uint64_t window = length ? length : 0x100;
-    [report appendFormat:@"proc=0x%llx window=+0x%llx..+0x%llx (nothing is "
-                           @"dereferenced)\n",
-        (unsigned long long)proc, (unsigned long long)offset,
-        (unsigned long long)(offset + window)];
-
-    // Read the whole window in one call so the report cannot be half a dump if
-    // the transport starts failing partway. Bound first, then declare the
-    // buffer, so no read can be sized past it.
-    if (window > 0x200) return @"requested window is too large (max 0x200)";
-    uint8_t bytes[0x200];
-    if (krw_kreadbuf(proc + offset, bytes, (size_t)window) != KRWStatusOK) {
-        [report appendFormat:@"read failed: %@ — the transport is not reliable "
-            @"here, so no conclusion can be drawn", krw_last_error()];
+        line(@"not run: no proc address was supplied");
         return report;
     }
 
-    for (uint64_t at = 0; at < window; at += 8) {
+    const uint64_t window = length ? length : 0x80;
+    if (window > 0x400) {
+        line(@"requested window is too large (max 0x400)");
+        return report;
+    }
+    line([NSString stringWithFormat:@"proc=0x%llx window=+0x%llx..+0x%llx, "
+              @"%llu qwords, nothing is dereferenced",
+          (unsigned long long)proc, (unsigned long long)offset,
+          (unsigned long long)(offset + window),
+          (unsigned long long)(window / 8)]);
+
+    // One qword at a time, emitted as it arrives. A single 0x200-byte read
+    // through this transport takes minutes, and reporting nothing until it
+    // finished is what made the button look dead; streaming means the first
+    // line appears immediately and progress is visible throughout.
+    for (uint64_t at = 0; at + 8 <= window; at += 8) {
         uint64_t value = 0;
-        memcpy(&value, bytes + at, sizeof value);
+        const uint64_t address = proc + offset + at;
+        if (krw_kreadbuf(address, &value, sizeof value) != KRWStatusOK) {
+            line([NSString stringWithFormat:@"  +0x%03llx  read failed: %@",
+                  (unsigned long long)(offset + at), krw_last_error()]);
+            return report;
+        }
         uint64_t normalised = value | 0x0f00000000000000ULL;
         const BOOL pointer = normalised >= 0xfffffe0000000000ULL &&
                              normalised < 0xfffffffffffff000ULL;
-        [report appendFormat:@"  +0x%03llx  %016llx  %@\n",
-            (unsigned long long)(offset + at), (unsigned long long)value,
-            pointer ? @"<kernel pointer>" :
-                (value < 0x100000 ? @"<small int>" : @"")];
+        line([NSString stringWithFormat:@"  +0x%03llx  %016llx  %@",
+              (unsigned long long)(offset + at), (unsigned long long)value,
+              pointer ? @"<kernel pointer>" :
+                  (value < 0x100000 ? @"<small int>" : @"")]);
     }
 
-    // Now decode it rather than leaving the reader to squint. struct filedesc
-    // puts fd_nfiles, fd_afterlast and fd_freefile together as three consecutive
-    // 32-bit ints, with fd_ofiles (a pointer) after them; whether an extra six
-    // counters sit in between depends on CONFIG_PROC_RESOURCE_LIMITS, which is
-    // exactly the uncertainty that has been crashing this walk.
-    [report appendString:@"\nfd-table signature scan:\n"];
-    unsigned found = 0;
-    for (uint64_t at = 0; at + 32 <= window; at += 4) {
-        uint32_t a = 0, b = 0, c = 0;
-        memcpy(&a, bytes + at, 4);
-        memcpy(&b, bytes + at + 4, 4);
-        memcpy(&c, bytes + at + 8, 4);
-        // A plausible filedesc: a capacity above the four descriptors we know
-        // are open, a high-water mark between that and the capacity, and a next
-        // free slot somewhere in the same range.
-        const BOOL plausible = a >= 5 && a <= 0x10000 &&
-                               b >= 1 && b <= a &&
-                               c >= 0 && c <= b;
-        if (!plausible) continue;
-        // fd_ofiles is a pointer 0x18 after those three ints (0x28 - 0x10 for the
-        // non-limits layout) or 0x30 after them (0x40 - 0x10 with the counters).
-        for (uint64_t extra = 0x18; extra <= 0x30; extra += 8) {
-            if (at + 12 + extra > window) continue;
-            uint64_t candidate = 0;
-            memcpy(&candidate, bytes + at + 12 + extra, 8);
-            uint64_t norm = candidate | 0x0f00000000000000ULL;
-            if (norm < 0xfffffe0000000000ULL || norm >= 0xfffffffffffff000ULL) {
-                continue;
-            }
-            [report appendFormat:
-                @"  three ints %u/%u/%u at +0x%03llx, pointer 0x%llx at +0x%03llx "
-                 @"-> fd_ofiles offset inside filedesc would be 0x%llx\n",
-                a, b, c, (unsigned long long)(offset + at),
-                (unsigned long long)candidate,
-                (unsigned long long)(offset + at + 12 + extra),
-                (unsigned long long)(at + 12 + extra)];
-            ++found;
-        }
-    }
-    if (!found) {
-        [report appendString:@"  none found: either the window missed the "
-                               @"filedesc, or these offsets are wrong too\n"];
-    }
+    line(@"done: nothing was dereferenced or written");
     return report;
 }
 
