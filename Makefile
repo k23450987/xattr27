@@ -17,7 +17,7 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = xattrfix27
 
-APP_FILES = XFAppDelegate.m XFKernel.m XFScanner.m XFScanViewController.m main.m
+APP_FILES = XFAppDelegate.m XFKernel.m XFLog.m XFScanner.m XFScanViewController.m main.m
 XATTRFIX_TERMINUS_OBJC = \
     terminus/krw/krw.m terminus/krw/krw_api.m terminus/krw/transport.m \
     terminus/krw/hwx_layout.m terminus/krw/target_profile.m \

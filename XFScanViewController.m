@@ -13,6 +13,7 @@
 
 #import "XFScanViewController.h"
 
+#import "XFLog.h"
 #import "XFKernel.h"
 #import "XFScanner.h"
 #import "terminus/krw/krw.h"
@@ -55,6 +56,8 @@ static NSURL *StateURL(NSString *name) {
 @property (nonatomic, copy) NSArray<XFAppRecord *> *records;
 @property (nonatomic, assign) BOOL tokensReady;
 @property (nonatomic, assign) BOOL busy;
+@property (nonatomic, strong) id backgroundObserver;
+@property (nonatomic, strong) id foregroundObserver;
 @property (nonatomic, assign) NSInteger visiblePane;
 /// Our own proc, as reported by Terminus while it walks allproc for the sandbox
 /// patch. Reusing it keeps the chown pass to a handful of kernel reads.
@@ -67,6 +70,19 @@ static NSURL *StateURL(NSString *name) {
 
 #pragma mark - Lifecycle
 
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    // Not XFLogClose(): this fires in the background too, and closing the
+    // descriptor there would silence the log for the rest of the boot.
+    XFLogPause();
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (!XFLogPath().length) return;
+    XFLogResume();
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"3-App Bypass";
@@ -75,9 +91,23 @@ static NSURL *StateURL(NSString *name) {
     self.visiblePane = 1;   // open on the app list; the log is one tap away
 
     [self buildInterface];
+    XFLogOpen();
     [self appendLog:[NSString stringWithFormat:@"device %@ build %@",
                      SysctlString("hw.machine") ?: @"?",
                      SysctlString("kern.osversion") ?: @"?"]];
+
+    // A panic leaves no chance to read anything, so the previous run's tail is
+    // shown immediately: it is the crash context, already on disk.
+    if (!XFLogPreviousRunEndedCleanly()) {
+        NSString *tail = XFLogPreviousTail(40);
+        [self appendLog:@"previous run did not finish — last 40 lines follow"];
+        if (tail.length) {
+            for (NSString *line in [tail componentsSeparatedByString:@"\n"]) {
+                if (line.length) [self appendLog:[@"| " stringByAppendingString:line]];
+            }
+        }
+        [self appendLog:@"previous run tail ends here"];
+    }
 
     // The diagnostic answer must be visible without running anything: if the
     // bundle root is already listable, an earlier run in this boot left the
@@ -89,6 +119,14 @@ static NSURL *StateURL(NSString *name) {
     } else {
         [self appendLog:@"bundle root closed — tap Acquire Access to issue sandbox tokens"];
     }
+}
+
+- (void)shareLog:(id)sender {
+    NSURL *url = [NSURL fileURLWithPath:XFLogPath()];
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[ url ] applicationActivities:nil];
+    share.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:share animated:YES completion:nil];
 }
 
 - (void)buildInterface {
@@ -127,6 +165,7 @@ static NSURL *StateURL(NSString *name) {
              @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
              @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ],
              @[ @"Probe Write Model", NSStringFromSelector(@selector(probeWriteModel:)) ],
+             @[ @"Share Log File", NSStringFromSelector(@selector(shareLog:)) ],
          ]) {
         [self.buttons addArrangedSubview:[self makeButton:spec[0]
                                                    action:NSSelectorFromString(spec[1])]];
@@ -148,7 +187,7 @@ static NSURL *StateURL(NSString *name) {
         [column.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [column.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [column.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [self.buttons.heightAnchor constraintEqualToConstant:132],
+        [self.buttons.heightAnchor constraintEqualToConstant:180],
     ]];
 
     // The log keeps a usable height while both panes stay in the layout, so
@@ -188,6 +227,7 @@ static NSURL *StateURL(NSString *name) {
 
 - (void)appendLog:(NSString *)line {
     NSLog(@"[xattrfix27] %@", line);
+    XFLogLine(@"%@", line);
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.logText appendString:line];
         [self.logText appendString:@"\n"];
@@ -219,6 +259,7 @@ static NSURL *StateURL(NSString *name) {
     self.busy = YES;
     [self appendLog:@"krw_init…"];
     [self switchToLogPane];
+    XFLogMarker(@"acquire: krw_init starting (the ANE stage is the long one)");
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         krw_log_block_t logger = ^(NSString *line) {
@@ -340,6 +381,9 @@ static NSURL *StateURL(NSString *name) {
         : @"tokens issued but the bundle root is still closed"];
 
     [self appendLog:XFKernelDescribeSession()];
+    XFLogMarker(@"acquire: tokens consumed, tokensReady=%d proc=0x%llx",
+                self.tokensReady ? 1 : 0,
+                (unsigned long long)self.terminusSelfProc);
     if (!self.terminusSelfProc) {
         [self appendLog:@"chown pass NOT armed: Terminus did not print our proc "
                           @"address, so there is no safe starting point"];

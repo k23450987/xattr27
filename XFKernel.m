@@ -4,6 +4,7 @@
 //
 
 #import "XFKernel.h"
+#import "XFLog.h"
 
 #import "terminus/krw/krw.h"
 
@@ -130,16 +131,32 @@ static BOOL IsKernelPointer(uint64_t value) {
     return untagged >= 0xfffffe0000000000ULL && untagged < 0xfffffffffffff000ULL;
 }
 
+/// Every kernel read is bracketed in the log. If the transport panics inside
+/// one of them, the last two lines on disk name the exact address and width, and
+/// the missing "ok" line proves it died during that call rather than after it.
 static BOOL KRead32(uint64_t address, uint32_t *out) {
+    XFLogMarker(@"kread32 0x%llx …", (unsigned long long)address);
     uint32_t value = 0;
-    if (krw_kreadbuf(address, &value, sizeof value) != 0) return NO;
+    if (krw_kreadbuf(address, &value, sizeof value) != 0) {
+        XFLogMarker(@"kread32 0x%llx FAILED: %@", (unsigned long long)address,
+                    krw_last_error());
+        return NO;
+    }
+    XFLogLine(@"kread32 0x%llx ok = 0x%x", (unsigned long long)address, value);
     *out = value;
     return YES;
 }
 
 static BOOL KRead64(uint64_t address, uint64_t *out) {
+    XFLogMarker(@"kread64 0x%llx …", (unsigned long long)address);
     uint64_t value = 0;
-    if (krw_kreadbuf(address, &value, sizeof value) != 0) return NO;
+    if (krw_kreadbuf(address, &value, sizeof value) != 0) {
+        XFLogMarker(@"kread64 0x%llx FAILED: %@", (unsigned long long)address,
+                    krw_last_error());
+        return NO;
+    }
+    XFLogLine(@"kread64 0x%llx ok = 0x%llx", (unsigned long long)address,
+              (unsigned long long)value);
     *out = value;
     return YES;
 }
@@ -156,7 +173,15 @@ static BOOL KWrite32(uint64_t address, uint32_t value) {
     uint8_t bytes[8];
     memcpy(bytes, &word, 8);
     memcpy(bytes + offset, &value, sizeof value);
-    if (krw_kwritebuf(aligned, bytes, sizeof bytes) != 0) return NO;
+    XFLogMarker(@"kwrite32 0x%llx = 0x%x (was 0x%llx) …",
+                (unsigned long long)address, value,
+                (unsigned long long)word);
+    if (krw_kwritebuf(aligned, bytes, sizeof bytes) != 0) {
+        XFLogMarker(@"kwrite32 0x%llx FAILED: %@", (unsigned long long)address,
+                    krw_last_error());
+        return NO;
+    }
+    XFLogLine(@"kwrite32 0x%llx wrote", (unsigned long long)address);
 
     uint64_t check = 0;
     if (!KRead64(aligned, &check)) return NO;
@@ -240,8 +265,10 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
     gSessionNote = nil;
     gWalkNote = nil;
 
+    XFLogMarker(@"chown: begin");
     if (!krw_is_ready()) {
         gSessionNote = @"no live KRW session";
+        XFLogMarker(@"chown: %@", gSessionNote);
         return gSessionNote;
     }
 
@@ -299,6 +326,7 @@ int XFKernelOwnPath(const char *path, uid_t uid, gid_t gid,
         return -1;
     }
 
+    XFLogMarker(@"chown: resolve fsnode for %s", path);
     uint64_t fsnode = FsNodeForPath(path);
     if (!fsnode) {
         if (detail) *detail = [NSString stringWithFormat:
@@ -323,8 +351,10 @@ int XFKernelOwnPath(const char *path, uid_t uid, gid_t gid,
         return -1;
     }
 
+    XFLogMarker(@"chown: guard passed, writing uid/gid on %s", path);
     BOOL ok = KWrite32(fsnode + offsetof(struct apfs_fsnode, uid), uid);
     ok = ok && KWrite32(fsnode + offsetof(struct apfs_fsnode, gid), gid);
+    XFLogMarker(@"chown: writes %@ for %s", ok ? @"ok" : @"failed", path);
 
     sync();
     sync();
