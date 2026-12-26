@@ -204,7 +204,7 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
     if (self.busy) return;
-    self.setBusy(YES);
+    self.busy = YES;
     [self appendLog:@"krw_init…"];
     [self switchToLogPane];
 
@@ -217,7 +217,7 @@ static NSURL *StateURL(NSString *name) {
             NSString *error = krw_last_error() ?: @"unknown";
             [self appendLog:[NSString stringWithFormat:@"krw_init failed (%d): %@",
                              status, error]];
-            dispatch_async(dispatch_get_main_queue(), ^{ self.setBusy(NO); });
+            dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
             return;
         }
 
@@ -248,7 +248,7 @@ static NSURL *StateURL(NSString *name) {
         if (!tokens.count) {
             [self appendLog:[NSString stringWithFormat:@"no tokens: %@",
                              failure ?: @"unknown"]];
-            dispatch_async(dispatch_get_main_queue(), ^{ self.setBusy(NO); });
+            dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
             return;
         }
 
@@ -278,7 +278,7 @@ static NSURL *StateURL(NSString *name) {
                              : @"chown pass armed"];
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.setBusy(NO);
+            self.busy = NO;
             if (self.tokensReady) [self rescan];
         });
     });
@@ -363,7 +363,7 @@ static NSURL *StateURL(NSString *name) {
         return;
     }
 
-    self.setBusy(YES);
+    self.busy = YES;
     [self switchToLogPane];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSUInteger succeeded = 0;
@@ -377,7 +377,7 @@ static NSURL *StateURL(NSString *name) {
         [self appendLog:[NSString stringWithFormat:@"done: %lu/%lu now bypassed",
                          (unsigned long)succeeded, (unsigned long)targets.count]];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.setBusy(NO);
+            self.busy = NO;
             [self rescan];
         });
     });
