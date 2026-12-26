@@ -1372,9 +1372,31 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             self.targetIdentifier],
         @"kernelcache",
     ];
+
+    // Offline path first: the exact-build image can be copied into the app's
+    // Documents directory (through a file manager, or by dropping it into the
+    // IPA before installation) when Apple's CDN is unreachable. This is the
+    // only place the app reads without the network.
+    NSURL *documents = [[[NSFileManager defaultManager]
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
+        firstObject];
+    for (NSString *name in names) {
+        NSString *path = [[documents URLByAppendingPathComponent:name] path];
+        if (path.length &&
+            [NSFileManager.defaultManager fileExistsAtPath:path]) {
+            [self emit:[NSString stringWithFormat:
+                @"KASLR KERNELCACHE using Documents image path=%@", path]];
+            return path;
+        }
+    }
+
     for (NSString *name in names) {
         NSString *path = [NSBundle.mainBundle pathForResource:name ofType:nil];
-        if (path.length) return path;
+        if (path.length) {
+            [self emit:[NSString stringWithFormat:
+                @"KASLR KERNELCACHE using bundled image path=%@", path]];
+            return path;
+        }
     }
     return nil;
 }

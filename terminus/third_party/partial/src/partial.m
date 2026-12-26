@@ -104,6 +104,15 @@
         return nil;
     }
 
+    // Apple's CDN answers some Range requests with 200 and the whole object
+    // instead of 206. Accepting that is safe: the body is sliced to the
+    // requested window below, so a full-body reply still yields exactly the
+    // bytes the caller asked for.
+    if (response.statusCode == 200 && data.length > NSMaxRange(range)) {
+        log(@"Range served as 200 with a full body; slicing locally");
+        return [data subdataWithRange:range];
+    }
+
     if (response.statusCode != 206) {
         log(@"Server did not return a 206 status code!");
         if (error) {
@@ -134,11 +143,27 @@
         return err(@"Server did not return a 200 status code!");
     }
 
-    // Check for range support
-    NSString* range = [response valueForHTTPHeaderField:@"Accept-Ranges"];
-    if (![range isEqualToString:@"bytes"]) {
-        log(@"Server does not support range requests!");
-        return err(@"Server does not support range requests!");
+    // Apple's CDN omits Accept-Ranges on HEAD, which says nothing about the
+    // GET path. Ask for the trailing EOCD with an actual Range request and
+    // check the reply instead of trusting the HEAD advertisement. Only a
+    // reply with no usable status counts as "range unsupported".
+    NSString* advertised = [response valueForHTTPHeaderField:@"Accept-Ranges"];
+    if (![advertised isEqualToString:@"bytes"]) {
+        NSMutableURLRequest* probe = [NSMutableURLRequest requestWithURL:self->_url];
+        probe.HTTPMethod = @"GET";
+        [probe setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
+
+        NSHTTPURLResponse* probeResponse = nil;
+        NSError* probeError = nil;
+        NSData* probeData = [self _makeSynchronousRequest:probe
+                                        returningResponse:&probeResponse
+                                                    error:&probeError];
+        long status = (long)probeResponse.statusCode;
+        if (!probeData || (status != 206 && status != 200)) {
+            log(@"Range probe failed (status %ld)", status);
+            return err(@"Server does not honour range requests (status %ld)", status);
+        }
+        log(@"Accept-Ranges missing on HEAD but the Range probe returned %ld", status);
     }
 
     self->_size = response.expectedContentLength;
