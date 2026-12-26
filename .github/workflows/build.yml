@@ -1,0 +1,134 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner label'
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
+          - xcode-27
+      theos_ref:
+        description: 'Theos branch or tag'
+        required: false
+        default: 'master'
+
+jobs:
+  ipa:
+    # arm64e needs a toolchain whose clang/ld accept -arch arm64e; every label
+    # below has been validated in this environment. Pick per run from the
+    # workflow_dispatch dropdown, or override on push via the RUNNER env.
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 40
+
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      THEOS_PACKAGE_SCHEME: rootless
+      RUNNER_LABEL: ${{ inputs.runner || 'macos-latest' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain sanity
+        run: |
+          set -x
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ld -v 2>&1 | head -1 || true
+
+      - name: Install Theos
+        run: |
+          set -euo pipefail
+          git clone --recursive --depth 1 \
+            --branch "${{ inputs.theos_ref || github.event.inputs.theos_ref || 'master' }}" \
+            https://github.com/theos/theos.git "$THEOS"
+          curl -fsSL -o "$RUNNER_TEMP/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_arm64
+          chmod +x "$RUNNER_TEMP/ldid"
+          mkdir -p "$THEOS/bin"
+          mv "$RUNNER_TEMP/ldid" "$THEOS/bin/ldid"
+          # Rootless layout: apps land in /var/jb/Applications.
+          "$THEOS/bin/nicify.pl" "$THEOS/makefiles" >/dev/null 2>&1 || true
+
+      - name: Verify vendored Terminus sources
+        run: |
+          set -euo pipefail
+          for f in terminus/krw/krw.m terminus/krw/krw_api.m \
+                   terminus/krw/transport.m terminus/krw/hwx_layout.m \
+                   terminus/krw/target_profile.m terminus/krw/libkrw_conformance.m \
+                   terminus/krw/sandbox_token.m terminus/kaslr/kaslr_slide.c \
+                   terminus/kaslr/leak.c terminus/kpf/kpf.c; do
+            test -f "$f" || { echo "missing: $f"; exit 1; }
+          done
+          for t in read read_h12 write_max write_exact6 zero zero_h12 zero_h18; do
+            test -f "terminus/resources/${t}_template.hwx" \
+              || { echo "missing HWX: ${t}"; exit 1; }
+          done
+          echo "ok: all Terminus sources and 7 HWX carriers present"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          make -j"$(sysctl -n hw.ncpu)" \
+            THEOS="$THEOS" \
+            TARGET=iphone:clang:latest:15.0 \
+            ARCHS="arm64 arm64e" \
+            FINALPACKAGE=1 \
+            PACKAGE_BUILDNAME=ci \
+            DEBUG=0 \
+            STRIP=1 \
+            2>&1 | tee build.log
+
+      - name: Collect .app and package the IPA
+        run: |
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          set -x
+          find .theos -type f \( -name Info.plist -o -name xattrfix27 \) -print
+          APP=.theos/obj/xattrfix27.app
+          test -f "$APP/xattrfix27" || { echo "missing merged executable: $APP/xattrfix27"; exit 1; }
+          test -f "$APP/Info.plist" || { echo "missing app metadata: $APP/Info.plist"; exit 1; }
+          echo "app: $APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          lipo "$APP/xattrfix27" -verify_arch arm64 arm64e
+
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          /usr/bin/zip -qry "xattrfix27.ipa" Payload
+          /usr/bin/unzip -l "xattrfix27.ipa" | tail -5
+          shasum -a 256 "xattrfix27.ipa" | tee xattrfix27.ipa.sha256
+
+      - name: Report binary sections
+        run: |
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          BIN=Payload/xattrfix27.app/xattrfix27
+          echo "--- arch ---"; lipo -info "$BIN"
+          echo "--- __HWX sections (carriers are read back through getsectiondata) ---"
+          otool -l "$BIN" | awk '/sectname __/{print}' | sort -u
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xattrfix27-ipa
+          path: |
+            xattrfix27.ipa
+            xattrfix27.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7

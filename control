@@ -1,0 +1,9 @@
+Package: com.k23450987.xattrfix27
+Name: xattrfix27
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Remove com.apple.installd.validatedByFreeProfile from sideloaded app bundles on iOS 27.0-27.2.1, so installd stops counting them against the free-Apple-ID 3-app limit. Single feature, issued through Terminus kernel read/write and sandbox tokens.
+Maintainer: k23450987
+Author: k23450987
+Section: Utilities
+Depends: firmware (>= 15.0)
