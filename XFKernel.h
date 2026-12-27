@@ -63,7 +63,8 @@ NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
 ///   'D'  v_data at 0xd0 instead of 0xe0, over the 'A' vnode
 ///
 /// Returns the fsnode, or 0 with `note` naming the hop that failed.
-uint64_t XFKernelProbePath(char which, const char *filePath, NSString **note);
+uint64_t XFKernelProbePath(char which, const char *filePath,
+                           NSString *_Nullable *_Nullable note);
 
 /// Reads one field of a probed fsnode: 0 = ino, 1 = uid/gid word. Exposed so the
 /// UI can print a verdict without owning any kernel-read helper.

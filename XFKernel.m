@@ -498,7 +498,8 @@ BOOL XFKernelReadFsnodeField(uint64_t fsnode, int field, uint64_t *out) {
     return KRead64(fsnode + offset, out);
 }
 
-uint64_t XFKernelProbePath(char which, const char *filePath, NSString **note) {
+uint64_t XFKernelProbePath(char which, const char *filePath,
+                           NSString *_Nullable *_Nullable note) {
     if (which == 'A' || which == 'B') {
         if (which == 'A') {
             uint64_t vnode = VnodeViaCdir(filePath, note);
