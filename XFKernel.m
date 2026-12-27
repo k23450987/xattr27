@@ -155,6 +155,7 @@ static uint64_t NormalizePointer(uint64_t raw) {
 
 /// lara_profile_preserve_tag: canonical address plus whatever tag the raw value
 /// carried, which is what the carrier expects to be handed back.
+__attribute__((unused))
 static uint64_t PreserveTag(uint64_t raw, uint64_t resolved) {
     uint64_t canonical = NormalizePointer(resolved);
     uint64_t tag = raw & kVATagMask;
@@ -189,17 +190,30 @@ static uint64_t XPACI(uint64_t value) {
     return x0;
 }
 
-/// xpaci, exactly as lara-f2 defines it for the wide-VA layout.
+/// xpaci, with one deliberate difference from lara-f2: the result is returned
+/// canonical rather than tag-preserved.
+///
+/// lara-f2's own kread accepts a tag preserved in the top byte, because its
+/// carrier was built for this wide-VA layout. Terminus is not: its
+/// IsCanonicalKernelAddress only forgives a tag in bits 59:56, so a value like
+/// 0xebfffe1f41cd6400 normalises to 0xeffffe... and is rejected as out of range.
+/// That is exactly what the last run reported - 'fd_ofiles[fd] unreadable' with
+/// no panic, i.e. the primitive refusing the address rather than faulting on it.
+/// Handing it 0xfffffe1f41cd6400 instead passes the check, and lands inside the
+/// profile's kernel range 0xfffffe0000000000..0xfffffe8000000000.
 static uint64_t PACStrip(uint64_t raw) {
     if (!raw) return 0;
     uint64_t resolved = raw;
     if ((raw & 0xFFFFFF0000000000ULL) != 0xFFFFFF0000000000ULL) {
         resolved = XPACI(raw);
     }
-    return PreserveTag(raw, resolved);
+    return NormalizePointer(resolved);
 }
 
 static BOOL KRead32(uint64_t address, uint32_t *out) {
+    // Terminus rejects a wide-VA top-byte tag, so every address is canonicalised
+    // at the primitive boundary rather than trusting each caller to have done it.
+    address = NormalizePointer(address);
     XFLogMarker(@"kread32 0x%llx …", (unsigned long long)address);
     uint32_t value = 0;
     if (krw_kreadbuf(address, &value, sizeof value) != 0) {
@@ -213,6 +227,7 @@ static BOOL KRead32(uint64_t address, uint32_t *out) {
 }
 
 static BOOL KRead64(uint64_t address, uint64_t *out) {
+    address = NormalizePointer(address);
     XFLogMarker(@"kread64 0x%llx …", (unsigned long long)address);
     uint64_t value = 0;
     if (krw_kreadbuf(address, &value, sizeof value) != 0) {
@@ -532,15 +547,13 @@ NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
     // line appears immediately and progress is visible throughout.
     for (uint64_t at = 0; at + 8 <= window; at += 8) {
         uint64_t value = 0;
-        const uint64_t address = proc + offset + at;
+        const uint64_t address = NormalizePointer(proc + offset + at);
         if (krw_kreadbuf(address, &value, sizeof value) != KRWStatusOK) {
             line([NSString stringWithFormat:@"  +0x%03llx  read failed: %@",
                   (unsigned long long)(offset + at), krw_last_error()]);
             return report;
         }
-        uint64_t normalised = value | 0x0f00000000000000ULL;
-        const BOOL pointer = normalised >= 0xfffffe0000000000ULL &&
-                             normalised < 0xfffffffffffff000ULL;
+        const BOOL pointer = IsKernelPointer(value);
         line([NSString stringWithFormat:@"  +0x%03llx  %016llx  %@",
               (unsigned long long)(offset + at), (unsigned long long)value,
               pointer ? @"<kernel pointer>" :
