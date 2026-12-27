@@ -607,22 +607,20 @@ static NSURL *StateURL(NSString *name) {
     // window, so it reports which slot is fd_cdir and whether v_data is where
     // we think. Following v_data blind, as the last build did, is what spent a
     // reboot without saying which of the two assumptions was wrong.
-    [self appendLog:@"step 1: probe fd_cdir and the vnode window (reads only)"];
-    XFLogMarker(@"inspect: vnode probe on %@", target.bundlePath);
+    // Five kernel reads at most, not a window. The previous scan did 27 clean
+    // reads and then hung for forty seconds - the transport gives out somewhere
+    // past thirty - so the confirmation is deliberately tiny: fd_cdir, then each
+    // v_data candidate plus its ino, accepted only when the inode matches.
+    [self appendLog:@"confirming the chain (at most 5 reads, writes nothing)"];
+    XFLogMarker(@"inspect: chain confirmation on %@", target.bundlePath);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        XFKernelProbeVnodeForPath(target.bundlePath.fileSystemRepresentation,
-                                  ^(NSString *line) {
+        XFKernelConfirmChain(target.bundlePath.fileSystemRepresentation,
+                             ^(NSString *line) {
             [self appendLog:line];
         });
-        XFLogMarker(@"inspect: vnode probe done (nothing written)");
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // Deliberately stop here. Whether to follow v_data is decided by
-            // reading the dump above, not by running further automatically.
-            [self appendLog:@"step 1 complete. Waiting for the dump to be read "
-                              @"before following v_data."];
-            self.busy = NO;
-        });
+        XFLogMarker(@"inspect: confirmation done (nothing written)");
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
     });
 }
 

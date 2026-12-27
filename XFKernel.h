@@ -52,9 +52,11 @@ NSString *_Nullable XFKernelBeginChown(uint64_t selfProc);
 NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
                                  uint64_t length, void (^_Nullable emit)(NSString *));
 
-/// Dumps the filedesc slots and the vnode fd_cdir points at, to distinguish
-/// 'fd_cdir is not a vnode' from 'v_data is not 0xe0'. Reads only.
-NSString *XFKernelProbeVnodeForPath(const char *path, void (^_Nullable emit)(NSString *));
+/// Confirms the vnode-to-fsnode chain in three reads, and only for the inode
+/// stat(2) reports for this exact path. Tries v_data at 0xe0 first, then the
+/// other kernel pointers the window scan observed. Writes nothing; a candidate
+/// is accepted only if the fsnode it reaches reports that inode.
+NSString *XFKernelConfirmChain(const char *path, void (^_Nullable emit)(NSString *));
 
 /// Read-only walk of proc -> p_fd -> fd_ofiles -> fileproc -> fp_glob ->
 /// fg_data -> vnode -> v_data, reporting every hop and the uid/gid the kernel
