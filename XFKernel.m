@@ -115,6 +115,10 @@ static const uint32_t kOffFsnodeIno = 8;   // struct apfs_fsnode { type; pad[7];
 static const uint32_t kOffFileprocFpGlob = 0x10;
 static const uint32_t kOffFileglobFgData = 0x38;
 static const uint32_t kOffVnodeVData = 0xe0;
+// fd_cdir, needed by probe path 'A'. struct filedesc puts it at base+0x48; the
+// device dump showed a plain tagged pointer there (0xf9fffe28d8744a00), i.e.
+// no PAC signature to deal with, unlike fd_ofiles.
+static const uint32_t kOffFiledescFdCdir = 0x48;
 
 static BOOL gSessionReady;
 static uint64_t gSelfProc;
@@ -453,6 +457,91 @@ NSString *XFKernelBeginChown(uint64_t selfProc) {
 /// proof that it landed on the right object before anything is written, and ino
 /// is the only field that can supply it: every bundle on this volume is 33:33,
 /// so agreeing on uid would be consistent with any of them.
+/// The vnode for a path over path 'A': fd_cdir, then v_data.
+static uint64_t VnodeViaCdir(const char *path, NSString **note) {
+    if (!gSelfProc || !IsKernelPointer(gSelfProc)) {
+        if (note) *note = @"A: no proc address";
+        return 0;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (note) *note = [NSString stringWithFormat:@"A: open failed (errno %d)", errno];
+        return 0;
+    }
+    int saved = open(".", O_RDONLY);
+    if (saved < 0 || fchdir(fd) != 0) {
+        if (note) *note = [NSString stringWithFormat:@"A: fchdir failed (errno %d)", errno];
+        if (saved >= 0) close(saved);
+        close(fd);
+        return 0;
+    }
+    uint64_t vnode = 0;
+    BOOL ok = KRead64(gSelfProc + kOffProcPFd + kOffFiledescFdCdir, &vnode);
+    vnode = PACStrip(vnode);
+    if (saved >= 0) fchdir(saved);
+    close(saved);
+    close(fd);
+    if (!ok) { if (note) *note = @"A: fd_cdir unreadable"; return 0; }
+    if (!IsKernelPointer(vnode)) {
+        if (note) *note = [NSString stringWithFormat:@"A: fd_cdir 0x%llx is not a vnode",
+                           (unsigned long long)vnode];
+        return 0;
+    }
+    return vnode;
+}
+
+BOOL XFKernelReadFsnodeField(uint64_t fsnode, int field, uint64_t *out) {
+    if (!IsKernelPointer(fsnode) || !out) return NO;
+    // 0 = ino at +0x08, 1 = the uid/gid qword at +0x80 (uid low, gid high).
+    const uint32_t offset = (field == 0) ? kOffFsnodeIno
+                                         : offsetof(struct apfs_fsnode, uid);
+    return KRead64(fsnode + offset, out);
+}
+
+uint64_t XFKernelProbePath(char which, const char *filePath, NSString **note) {
+    if (which == 'A' || which == 'B') {
+        if (which == 'A') {
+            uint64_t vnode = VnodeViaCdir(filePath, note);
+            if (!vnode) return 0;
+            uint64_t fsnode = 0;
+            if (!KRead64(vnode + kOffVnodeVData, &fsnode)) {
+                if (note) *note = @"A: vnode+0xe0 unreadable";
+                return 0;
+            }
+            fsnode = PACStrip(fsnode);
+            if (!IsKernelPointer(fsnode)) {
+                if (note) *note = [NSString stringWithFormat:
+                    @"A: vnode+0xe0 = 0x%llx is not an fsnode",
+                    (unsigned long long)fsnode];
+                return 0;
+            }
+            return fsnode;
+        }
+        return FsNodeForPathAnnotated(filePath, note);
+    }
+
+    // C and D reuse the cdir vnode but read v_data from a different offset -
+    // the window scan showed kernel pointers at 0xb8 and 0xd0 as well, and if
+    // 0xe0 is wrong one of them is the next candidate.
+    uint64_t vnode = VnodeViaCdir(filePath, note);
+    if (!vnode) return 0;
+    const uint32_t offset = (which == 'C') ? 0xb8 : 0xd0;
+    uint64_t fsnode = 0;
+    if (!KRead64(vnode + offset, &fsnode)) {
+        if (note) *note = [NSString stringWithFormat:@"%c: vnode+0x%x unreadable",
+                           which, offset];
+        return 0;
+    }
+    fsnode = PACStrip(fsnode);
+    if (!IsKernelPointer(fsnode)) {
+        if (note) *note = [NSString stringWithFormat:
+            @"%c: vnode+0x%x = 0x%llx is not a pointer", which, offset,
+            (unsigned long long)fsnode];
+        return 0;
+    }
+    return fsnode;
+}
+
 NSString *XFKernelConfirmChain(const char *path, void (^emit)(NSString *)) {
     NSMutableString *report = [NSMutableString string];
     void (^line)(NSString *) = ^(NSString *text) {

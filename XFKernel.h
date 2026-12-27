@@ -52,6 +52,23 @@ NSString *_Nullable XFKernelBeginChown(uint64_t selfProc);
 NSString *XFKernelDumpProcWindow(uint64_t proc, uint64_t offset,
                                  uint64_t length, void (^_Nullable emit)(NSString *));
 
+/// One probe path from proc to the fsnode, chosen by a short letter, so several
+/// can be exposed as separate buttons at once. Each path reports its own
+/// failure, which matters because a wrong hop can take the kernel down and every
+/// reboot costs minutes: trying three shapes in one build beats three builds.
+///
+///   'A'  fd_cdir    proc+0xd0+0x48 -> vnode -> +0xe0             plain tagged
+///   'B'  fd_ofiles  proc+0xd0+0x28 -> [fd] -> 0x10 -> 0x38       PAC-signed
+///   'C'  v_data at 0xb8 instead of 0xe0, over the 'A' vnode
+///   'D'  v_data at 0xd0 instead of 0xe0, over the 'A' vnode
+///
+/// Returns the fsnode, or 0 with `note` naming the hop that failed.
+uint64_t XFKernelProbePath(char which, const char *filePath, NSString **note);
+
+/// Reads one field of a probed fsnode: 0 = ino, 1 = uid/gid word. Exposed so the
+/// UI can print a verdict without owning any kernel-read helper.
+BOOL XFKernelReadFsnodeField(uint64_t fsnode, int field, uint64_t *out);
+
 /// Confirms the vnode-to-fsnode chain in three reads, and only for the inode
 /// stat(2) reports for this exact path. Tries v_data at 0xe0 first, then the
 /// other kernel pointers the window scan observed. Writes nothing; a candidate

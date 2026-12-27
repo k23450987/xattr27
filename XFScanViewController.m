@@ -20,6 +20,7 @@
 #import "terminus/krw/sandbox_token.h"
 
 #import <stdint.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
 
@@ -171,11 +172,18 @@ static NSURL *StateURL(NSString *name) {
 
     // Two rows of two. Four stacked buttons ate the log's height, and with five
     // in one column the log became unusable on a phone.
+    // One row per probe path. Trying the shapes in a single build is the whole
+    // point: a wrong hop can reboot the device, and each reboot costs minutes,
+    // so three paths per install beats three installs.
     NSArray<NSArray<NSArray<NSString *> *> *> *rows = @[
-        @[ @[ @"Acquire Access", NSStringFromSelector(@selector(acquireAccess:)) ],
-           @[ @"Inspect Chain", NSStringFromSelector(@selector(inspectChain:)) ] ],
-        @[ @[ @"Dump Proc Layout", NSStringFromSelector(@selector(dumpProcLayout:)) ],
-           @[ @"Remove Attribute", NSStringFromSelector(@selector(applyToCountedApps:)) ] ],
+        @[ @[ @"Acquire", NSStringFromSelector(@selector(acquireAccess:)) ],
+           @[ @"Probe A cdir", NSStringFromSelector(@selector(probeA:)) ] ],
+        @[ @[ @"Probe B ofiles", NSStringFromSelector(@selector(probeB:)) ],
+           @[ @"Probe C b8", NSStringFromSelector(@selector(probeC:)) ] ],
+        @[ @[ @"Probe D d0", NSStringFromSelector(@selector(probeD:)) ],
+           @[ @"Dump Proc", NSStringFromSelector(@selector(dumpProcLayout:)) ] ],
+        @[ @[ @"Inspect Chain", NSStringFromSelector(@selector(inspectChain:)) ],
+           @[ @"Remove Attr", NSStringFromSelector(@selector(applyToCountedApps:)) ] ],
     ];
     UIStackView *buttonRows = [[UIStackView alloc] initWithFrame:CGRectZero];
     buttonRows.axis = UILayoutConstraintAxisVertical;
@@ -211,7 +219,7 @@ static NSURL *StateURL(NSString *name) {
         [column.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [column.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [column.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-        [self.buttons.heightAnchor constraintEqualToConstant:96],
+        [self.buttons.heightAnchor constraintEqualToConstant:204],
     ]];
 
     // The log keeps a usable height while both panes stay in the layout, so
@@ -579,6 +587,61 @@ static NSURL *StateURL(NSString *name) {
         dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
     });
 }
+
+/// Shared body for the four probe buttons: one path, one target, one report.
+- (void)runProbe:(char)which title:(NSString *)title {
+    XFAppRecord *target = nil;
+    for (XFAppRecord *record in self.records) {
+        if (record.state != XFBypassStateBypassed) { target = record; break; }
+    }
+    if (!target) { [self appendLog:@"no non-bypassed app to probe"]; return; }
+    if (!krw_is_ready() || !self.terminusSelfProc) {
+        [self appendLog:@"probe needs a live session: tap Acquire first"];
+        [self switchToLogPane];
+        return;
+    }
+    if (self.busy) return;
+    self.busy = YES;
+    [self switchToLogPane];
+    XFLogMarker(@"probe %c: %@ on %@", which, title, target.bundlePath);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct stat expect;
+        const char *path = target.bundlePath.fileSystemRepresentation;
+        BOOL haveExpect = lstat(path, &expect) == 0;
+        NSString *note = nil;
+        uint64_t fsnode = XFKernelProbePath(which, path, &note);
+        if (!fsnode) {
+            [self appendLog:[NSString stringWithFormat:@"%c: %@", which,
+                             note ?: @"failed with no reason"]];
+            [self appendLog:[NSString stringWithFormat:@"%c: RESULT = path does not "
+                @"reach an fsnode", which]];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+            return;
+        }
+        uint64_t ino = 0;
+        BOOL haveIno = XFKernelReadFsnodeField(fsnode, 0, &ino);
+        NSString *verdict;
+        if (!haveIno) {
+            verdict = @"fsnode reached but ino unreadable";
+        } else if (haveExpect && ino == (uint64_t)expect.st_ino) {
+            verdict = @"RESULT = CHAIN OK (ino matches)";
+        } else {
+            verdict = @"RESULT = fsnode reached but ino does NOT match";
+        }
+        [self appendLog:[NSString stringWithFormat:
+            @"%c: fsnode 0x%llx ino=kernel %llu stat %ju -> %@",
+            which, (unsigned long long)fsnode, (unsigned long long)ino,
+            haveExpect ? (uintmax_t)expect.st_ino : 0, verdict]];
+        XFLogMarker(@"probe %c done: %@", which, verdict);
+        dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; });
+    });
+}
+
+- (IBAction)probeA:(id)sender { [self runProbe:'A' title:@"fd_cdir -> 0xe0"]; }
+- (IBAction)probeB:(id)sender { [self runProbe:'B' title:@"fd_ofiles chain"]; }
+- (IBAction)probeC:(id)sender { [self runProbe:'C' title:@"fd_cdir -> 0xb8"]; }
+- (IBAction)probeD:(id)sender { [self runProbe:'D' title:@"fd_cdir -> 0xd0"]; }
 
 - (IBAction)inspectChain:(id)sender {
     XFAppRecord *target = nil;
